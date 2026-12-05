@@ -67,17 +67,18 @@ export default function CatalogPage({ data, actions }) {
     setVMin('5')
   }
 
-  function handleScanResult({ code }) {
+  function handleScanResult({ code, formatLabel }) {
+    const tag = formatLabel ? ` (${formatLabel})` : ''
     if (scannerMode === 'field') {
       setVBarcode(code)
-      setScanBanner({ tone: 'ok', text: `Captured code ${code} into variant form.` })
+      setScanBanner({ tone: 'ok', text: `Captured code ${code}${tag} into variant form.` })
       return 'ok'
     }
     const existing = findVariantByCode(data, code)
     if (existing) {
       setScanBanner({
         tone: 'ok',
-        text: `Code ${code} is already registered: ${variantLabel(data, existing)} (${existing.stock} in stock).`,
+        text: `Code ${code}${tag} is already registered: ${variantLabel(data, existing)} (${existing.stock} in stock).`,
       })
       return 'ok'
     }

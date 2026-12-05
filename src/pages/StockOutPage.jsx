@@ -87,21 +87,22 @@ export default function StockOutPage({ data, actions }) {
     })
   }
 
-  function handleCodeScanned({ code }) {
+  function handleCodeScanned({ code, formatLabel }) {
+    const tag = formatLabel ? ` [${formatLabel}]` : ''
     const matched = findVariantByCode(data, code)
     if (matched) {
       const currentInCart = cart.find((x) => x.variantId === matched.id)?.qty || 0
       addVariantToCart(matched, 1)
       setScannerFeedback({
         tone: 'ok',
-        text: `Added ${variantLabel(data, matched)} (Qty in bill: ${currentInCart + 1})`,
+        text: `Added ${variantLabel(data, matched)}${tag} — Qty in bill: ${currentInCart + 1}`,
       })
       return 'ok'
     }
 
     setScannerFeedback({
       tone: 'warn',
-      text: `Unknown code "${code}" — register it once to continue.`,
+      text: `Unknown code "${code}"${tag} — register it once to continue.`,
     })
     setScannerOpen(false)
     setQuickRegCode(code)

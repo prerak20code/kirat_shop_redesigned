@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { variantLabel } from '../lib/calculations'
 
 export default function QuickRegisterModal({
@@ -23,6 +23,24 @@ export default function QuickRegisterModal({
     data.variants.find((v) => !v.barcode)?.id || data.variants[0]?.id || ''
   )
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    setMode('new')
+    setProductId(data.products[0]?.id || '__new__')
+    setNewProductName('')
+    setNewProductCategory('')
+    setBrand('')
+    setVehicle('')
+    setPartNo('')
+    setStock('0')
+    setMinStock('5')
+    setLinkVariantId(
+      data.variants.find((v) => !v.barcode)?.id || data.variants[0]?.id || ''
+    )
+    setError('')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, scannedCode])
 
   if (!open) return null
 
