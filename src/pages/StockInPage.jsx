@@ -54,7 +54,7 @@ export default function StockInPage({ data, actions }) {
     return { tone: 'muted', text: 'No purchase history yet for this part.' }
   }, [data, variantId, supplierId])
 
-  function applyVariantSelection(v, sourceCode) {
+  function applyVariantSelection(v, sourceCode, formatLabel) {
     setVariantId(v.id)
     setFormError('')
     const lastForSupplier = supplierId
@@ -64,21 +64,23 @@ export default function StockInPage({ data, actions }) {
     if (lastAny && cost === '') {
       setCost(String(lastAny.cost))
     }
+    const tag = formatLabel ? ` (${formatLabel})` : ''
     setScanFeedback({
       tone: 'ok',
-      text: `Matched ${variantLabel(data, v)}${v.partNo ? ` (${v.partNo})` : ''} via code ${sourceCode || v.barcode || v.partNo}.`,
+      text: `Matched ${variantLabel(data, v)}${v.partNo ? ` (${v.partNo})` : ''} via code ${sourceCode || v.barcode || v.partNo}${tag}.`,
     })
   }
 
-  function handleCodeDetected({ code }) {
+  function handleCodeDetected({ code, formatLabel }) {
     const matched = findVariantByCode(data, code)
     if (matched) {
-      applyVariantSelection(matched, code)
+      applyVariantSelection(matched, code, formatLabel)
       return 'ok'
     }
+    const tag = formatLabel ? ` (${formatLabel})` : ''
     setScanFeedback({
       tone: 'warn',
-      text: `Code "${code}" is not registered yet — save part details once below.`,
+      text: `Code "${code}"${tag} is not registered yet — save part details once below.`,
     })
     setQuickRegCode(code)
     return 'unknown'

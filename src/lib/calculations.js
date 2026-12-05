@@ -99,6 +99,18 @@ export function findVariantByCode(state, rawCode) {
     }
   }
 
+  // Match Codabar values interchangeably with or without A-D start/stop guard letters
+  const strippedInput = compact.replace(/^[a-d](.{3,})[a-d]$/, '$1')
+  if (strippedInput) {
+    const codabarMatch = state.variants.find((v) => {
+      if (!v.barcode) return false
+      const stored = compactCode(v.barcode)
+      const strippedStored = stored.replace(/^[a-d](.{3,})[a-d]$/, '$1')
+      return strippedStored === strippedInput
+    })
+    if (codabarMatch) return codabarMatch
+  }
+
   return null
 }
 

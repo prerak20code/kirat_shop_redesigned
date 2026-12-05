@@ -522,28 +522,41 @@ input:focus-visible, select:focus-visible { outline: 2px solid rgba(168, 201, 70
 }
 .modal-close:hover { background: var(--surface-muted); }
 .modal-foot {
-  display: flex; align-items: center; justify-content: flex-end; gap: 10px;
-  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); flex-wrap: wrap;
+  display: flex; align-items: center; justify-content: flex-end; gap: 12px;
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); flex-wrap: wrap;
 }
-.modal-foot-note { margin-right: auto; font-size: 10px; color: var(--ink-faint); font-family: var(--mono); }
+.modal-foot-note { flex: 1 1 240px; margin-right: auto; font-size: 10px; line-height: 1.4; color: var(--ink-faint); font-family: var(--mono); }
 
 /* Camera Scanner Modal */
 .scanner-toolbar {
-  display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; margin-bottom: 12px;
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+  margin-bottom: 12px; flex-wrap: wrap;
 }
-.scanner-camera-select { flex: 1; }
+.scanner-camera-select { flex: 1; min-width: 170px; }
 .scanner-camera-select select { margin: 0; min-height: 36px; padding: 6px 10px; }
+.scanner-toolbar-buttons { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.sr-only-input {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .scanner-toggle {
   height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line-strong);
   background: var(--surface-soft); color: var(--ink-soft); font-size: 11px; font-weight: 700; cursor: pointer;
+  white-space: nowrap; transition: background .14s ease, border-color .14s ease, color .14s ease;
 }
+.scanner-toggle:hover:not(:disabled) { border-color: #bfc6b6; color: var(--ink-strong); background: #fff; }
+.scanner-toggle:disabled { opacity: .6; cursor: wait; }
 .scanner-toggle.is-on { background: var(--accent-soft); border-color: #c5de7c; color: #365218; }
+.scanner-photo-btn { background: #fff; color: var(--ink); border-color: var(--line-strong); }
 .scanner-stage {
-  position: relative; min-height: 250px; border-radius: 12px; overflow: hidden;
+  position: relative; min-height: 220px; border-radius: 12px; overflow: hidden;
   background: var(--rail); border: 1px solid #2b382d;
 }
-.scanner-viewport { width: 100%; min-height: 250px; }
-.scanner-viewport video { width: 100% !important; height: auto !important; display: block; border-radius: 10px; }
+.scanner-viewport { width: 100%; min-height: 220px; display: flex; align-items: center; justify-content: center; }
+.scanner-viewport video, .scanner-video {
+  width: 100% !important; max-height: 360px; object-fit: cover; height: auto !important;
+  display: block; border-radius: 10px;
+}
 .scanner-reticle {
   position: absolute; inset: 14% 12%; pointer-events: none;
 }

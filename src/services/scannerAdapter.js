@@ -1,145 +1,326 @@
-import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode'
+import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader'
+import readerWasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url'
+import {
+  CAMERA_READER_OPTIONS,
+  PHOTO_READER_PASSES,
+  createScanConsensus,
+  pickBestReadResult,
+} from '../lib/scanConsensus'
 
-// Checksum-verified 2D + 1D formats only (excludes unchecksummed ITF/Codabar
-// which commonly misread random bars as different numbers on camera frames).
-export const SUPPORTED_FORMATS = [
-  Html5QrcodeSupportedFormats.QR_CODE,
-  Html5QrcodeSupportedFormats.DATA_MATRIX,
-  Html5QrcodeSupportedFormats.EAN_13,
-  Html5QrcodeSupportedFormats.EAN_8,
-  Html5QrcodeSupportedFormats.UPC_A,
-  Html5QrcodeSupportedFormats.UPC_E,
-  Html5QrcodeSupportedFormats.CODE_128,
-]
+// Configure ZXing-C++ WebAssembly once to load the locally bundled .wasm file
+// (zero CDN dependency — works offline, in iframes, and under GitHub Pages subpaths).
+let wasmReadyPromise = null
+export function ensureScannerEngineReady() {
+  if (!wasmReadyPromise) {
+    wasmReadyPromise = Promise.resolve(
+      prepareZXingModule({
+        overrides: {
+          locateFile: (path, prefix) => {
+            if (path.endsWith('.wasm')) return readerWasmUrl
+            return `${prefix}${path}`
+          },
+        },
+        fireImmediately: true,
+      })
+    ).catch((err) => {
+      wasmReadyPromise = null
+      throw err
+    })
+  }
+  return wasmReadyPromise
+}
 
-const TWO_D_FORMATS = new Set(['QR_CODE', 'DATA_MATRIX', 'AZTEC', 'PDF_417'])
+// Human-readable summary of all symbologies supported by the universal reader.
+export const SUPPORTED_FORMATS_SUMMARY =
+  'All 1D & 2D: QR, DataMatrix, EAN/UPC, Code 128/39/93, Codabar, ITF, DataBar, PDF417, Aztec'
 
 /**
- * Decoupled scanner adapter interface.
- * Any hardware/source adapter emits normalized `{ code, format, source }` payloads.
- * Swap or add adapters here (e.g. Bluetooth HID/Serial or native bridge) without
- * changing page components.
+ * Decodes any 1D or 2D barcode from an uploaded photo / File / Blob using
+ * multi-pass ZXing-C++ (standard, aggressive 4x downscale for 4K/grainy labels,
+ * global histogram, and fixed threshold). Handles any rotation automatically.
+ */
+export async function scanImageFile(fileOrBlob) {
+  if (!fileOrBlob) return null
+  await ensureScannerEngineReady()
+
+  for (const passOptions of PHOTO_READER_PASSES) {
+    try {
+      const results = await readBarcodes(fileOrBlob, passOptions)
+      const best = pickBestReadResult(results)
+      if (best) {
+        return { ...best, source: 'photo' }
+      }
+    } catch {
+      // Try next binarizer/downscale pass
+    }
+  }
+  return null
+}
+
+/**
+ * Decoupled universal camera scanner adapter powered by ZXing-C++ (WASM).
+ * Emits normalized `{ code, format, formatLabel, is2D, source }` payloads.
+ * Reads all 1D linear and 2D matrix symbologies in any orientation (0°/90°/180°/270°).
  */
 export function createCameraScannerAdapter({
   elementId,
   onScan,
   onError,
   onCandidate,
+  onCapabilities,
 }) {
-  let instance = null
+  let stream = null
+  let videoEl = null
+  let videoTrack = null
   let running = false
-  // Multi-frame consensus state for 1D barcodes so single-frame misreads are rejected
-  let pending1D = { code: '', count: 0, lastAt: 0 }
+  let loopTimer = null
+  let decodingFrame = false
+  let frameIndex = 0
+  let torchOn = false
+  let torchSupported = false
+
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  const consensus = createScanConsensus({
+    consensusWindowMs: 1200,
+    requiredReads: 2,
+    repeatCooldownMs: 1400,
+  })
 
   async function listCameras() {
     try {
-      const devices = await Html5Qrcode.getCameras()
-      return devices || []
+      if (!navigator.mediaDevices?.enumerateDevices) return []
+      const devices = await navigator.mediaDevices.enumerateDevices()
+      return devices
+        .filter((d) => d.kind === 'videoinput')
+        .map((d, idx) => ({
+          id: d.deviceId,
+          label: d.label || `Camera ${idx + 1}`,
+        }))
     } catch {
       return []
     }
   }
 
-  async function start(cameraIdOrConfig) {
+  async function setTorch(enabled) {
+    if (!videoTrack || !torchSupported) return false
+    try {
+      await videoTrack.applyConstraints({ advanced: [{ torch: Boolean(enabled) }] })
+      torchOn = Boolean(enabled)
+      return torchOn
+    } catch {
+      return torchOn
+    }
+  }
+
+  function scheduleNextFrame(delayMs = 70) {
+    if (!running) return
+    clearTimeout(loopTimer)
+    loopTimer = setTimeout(scanLoopTick, delayMs)
+  }
+
+  async function scanLoopTick() {
+    if (!running || !videoEl || decodingFrame) return
+    if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+      scheduleNextFrame(100)
+      return
+    }
+
+    decodingFrame = true
+    try {
+      const vw = videoEl.videoWidth
+      const vh = videoEl.videoHeight
+
+      // Alternate between a crisp center crop (ideal for small/dense 1D box labels)
+      // and the full frame (ideal for wide, vertical, or off-center labels).
+      const useCenterCrop = frameIndex % 2 === 0
+      frameIndex += 1
+
+      let sx = 0
+      let sy = 0
+      let sw = vw
+      let sh = vh
+
+      if (useCenterCrop) {
+        sw = Math.floor(vw * 0.88)
+        sh = Math.floor(vh * 0.64)
+        sx = Math.floor((vw - sw) / 2)
+        sy = Math.floor((vh - sh) / 2)
+      }
+
+      // Cap processing dimension to keep WASM decode fast (~20-40ms) while
+      // retaining enough resolution for thin 1D bars (Code 39/93/128/Codabar).
+      const maxDim = useCenterCrop ? 1024 : 960
+      const scale = Math.min(1, maxDim / Math.max(sw, sh))
+      const dw = Math.max(1, Math.round(sw * scale))
+      const dh = Math.max(1, Math.round(sh * scale))
+
+      if (canvas.width !== dw || canvas.height !== dh) {
+        canvas.width = dw
+        canvas.height = dh
+      }
+
+      ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, dw, dh)
+      const imageData = ctx.getImageData(0, 0, dw, dh)
+
+      const results = await readBarcodes(imageData, CAMERA_READER_OPTIONS)
+      if (!running) return
+
+      const best = pickBestReadResult(results)
+      if (best) {
+        const verdict = consensus.push(best.code, best.format, Date.now(), 'camera')
+        if (verdict.status === 'accepted') {
+          onScan?.(verdict.payload)
+        } else if (verdict.status === 'verifying') {
+          onCandidate?.(verdict.payload)
+        }
+      }
+    } catch {
+      // Ignore individual frame decode failures and continue scanning
+    } finally {
+      decodingFrame = false
+      if (running) {
+        scheduleNextFrame(65)
+      }
+    }
+  }
+
+  async function start(cameraId) {
     await stop()
-    pending1D = { code: '', count: 0, lastAt: 0 }
+    consensus.reset()
+    frameIndex = 0
 
-    instance = new Html5Qrcode(elementId, {
-      formatsToSupport: SUPPORTED_FORMATS,
-      useBarCodeDetectorIfSupported: true,
-      verbose: false,
-    })
+    if (!navigator.mediaDevices?.getUserMedia) {
+      const msg =
+        'Camera API is unavailable in this browser or context. Use "Scan photo" or a USB scanner below.'
+      onError?.(msg)
+      throw new Error(msg)
+    }
 
-    const cameraConfig = cameraIdOrConfig
-      ? { deviceId: { exact: cameraIdOrConfig } }
-      : { facingMode: 'environment' }
-
-    const scanConfig = {
-      fps: 15,
-      qrbox: (viewfinderWidth, viewfinderHeight) => {
-        // Wide landscape scan window works well for both horizontal 1D barcodes and QR codes
-        const boxW = Math.min(360, Math.max(210, Math.floor(viewfinderWidth * 0.86)))
-        const boxH = Math.min(240, Math.max(130, Math.floor(viewfinderHeight * 0.58)))
-        return { width: boxW, height: boxH }
-      },
-      aspectRatio: 1.5,
-      videoConstraints: {
-        ...cameraConfig,
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-      },
+    const host = document.getElementById(elementId)
+    if (!host) {
+      const msg = 'Scanner viewport element not found.'
+      onError?.(msg)
+      throw new Error(msg)
     }
 
     try {
-      await instance.start(
-        cameraIdOrConfig || { facingMode: 'environment' },
-        scanConfig,
-        (decodedText, decodedResult) => {
-          const code = String(decodedText || '').trim()
-          if (!code) return
-          const format =
-            decodedResult?.result?.format?.formatName || 'CODE'
+      await ensureScannerEngineReady()
 
-          // 2D codes (QR / DataMatrix) have built-in error correction -> accept immediately
-          if (TWO_D_FORMATS.has(format)) {
-            pending1D = { code: '', count: 0, lastAt: 0 }
-            onScan({ code, format, source: 'camera' })
-            return
+      const videoConstraints = cameraId
+        ? {
+            deviceId: { exact: cameraId },
+            width: { ideal: 1920, min: 640 },
+            height: { ideal: 1080, min: 480 },
+          }
+        : {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920, min: 640 },
+            height: { ideal: 1080, min: 480 },
           }
 
-          // 1D barcodes: require 2 matching reads within 1200ms before accepting
-          const now = Date.now()
-          if (pending1D.code === code && now - pending1D.lastAt <= 1200) {
-            pending1D.count += 1
-            pending1D.lastAt = now
-          } else {
-            pending1D = { code, count: 1, lastAt: now }
-            if (onCandidate) onCandidate({ code, format })
-          }
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: videoConstraints,
+      })
 
-          if (pending1D.count >= 2) {
-            pending1D = { code: '', count: 0, lastAt: 0 }
-            onScan({ code, format, source: 'camera' })
+      videoTrack = stream.getVideoTracks()[0] || null
+      torchOn = false
+      torchSupported = false
+
+      if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+        try {
+          const caps = videoTrack.getCapabilities()
+          torchSupported = Boolean(caps && caps.torch)
+          // Enable continuous autofocus if the device camera supports it
+          if (Array.isArray(caps?.focusMode) && caps.focusMode.includes('continuous')) {
+            await videoTrack.applyConstraints({
+              advanced: [{ focusMode: 'continuous' }],
+            })
           }
-        },
-        () => {
-          // Ignore per-frame decode misses
+        } catch {
+          // Camera capability tuning is strictly best-effort
         }
-      )
+      }
+
+      onCapabilities?.({ torchSupported, torchOn })
+
+      host.innerHTML = ''
+      videoEl = document.createElement('video')
+      videoEl.className = 'scanner-video'
+      videoEl.setAttribute('playsinline', 'true')
+      videoEl.muted = true
+      videoEl.autoplay = true
+      videoEl.srcObject = stream
+      host.appendChild(videoEl)
+
+      await videoEl.play()
       running = true
+      scheduleNextFrame(120)
     } catch (err) {
-      running = false
+      await stop()
       const message =
-        err?.message ||
-        (typeof err === 'string' ? err : 'Could not access camera.')
-      if (onError) onError(message)
-      throw err
+        err?.name === 'NotAllowedError'
+          ? 'Camera permission denied. Allow camera access, use "Scan photo", or enter a code below.'
+          : err?.name === 'NotFoundError'
+            ? 'No camera found on this device. Use "Scan photo" or a USB scanner below.'
+            : err?.message || 'Could not access camera.'
+      onError?.(message)
+      throw new Error(message)
     }
   }
 
   async function stop() {
-    pending1D = { code: '', count: 0, lastAt: 0 }
-    if (!instance) return
-    try {
-      if (running) {
-        await instance.stop()
-      }
-    } catch {
-      // Ignore stop errors if already stopped
-    }
-    try {
-      instance.clear()
-    } catch {
-      // Ignore clear errors
-    }
     running = false
-    instance = null
+    decodingFrame = false
+    clearTimeout(loopTimer)
+    loopTimer = null
+    consensus.reset()
+
+    if (videoTrack && torchOn) {
+      try {
+        await videoTrack.applyConstraints({ advanced: [{ torch: false }] })
+      } catch {
+        // Ignore torch shutdown errors
+      }
+    }
+    torchOn = false
+    torchSupported = false
+    videoTrack = null
+
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop()
+        } catch {
+          // Ignore track stop errors
+        }
+      }
+      stream = null
+    }
+
+    if (videoEl) {
+      try {
+        videoEl.pause()
+        videoEl.srcObject = null
+      } catch {
+        // Ignore video cleanup errors
+      }
+      videoEl.remove()
+      videoEl = null
+    }
+
+    const host = document.getElementById(elementId)
+    if (host) {
+      host.innerHTML = ''
+    }
   }
 
   return {
     listCameras,
     start,
     stop,
+    setTorch,
     isRunning: () => running,
   }
 }
@@ -151,7 +332,7 @@ export function createCameraScannerAdapter({
 export function normalizeManualScan(rawCode, source = 'manual') {
   const code = String(rawCode || '').trim()
   if (!code) return null
-  return { code, format: 'INPUT', source }
+  return { code, format: 'INPUT', formatLabel: 'Manual / Gun', source }
 }
 
 /**
