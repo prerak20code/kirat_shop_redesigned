@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { RegMark } from '../components/Bits'
+import { RegMark, ScanIcon } from '../components/Bits'
 import ScannerModal from '../components/ScannerModal'
 import QuickRegisterModal from '../components/QuickRegisterModal'
 import {
@@ -148,10 +148,11 @@ export default function StockInPage({ data, actions }) {
                 <span className="scan-strip-label">FAST PART LOOKUP</span>
                 <button
                   type="button"
-                  className="quick-action quick-action-primary"
+                  className="quick-action quick-action-primary scan-trigger-btn"
                   onClick={() => setScannerOpen(true)}
                 >
-                  Scan QR / Barcode
+                  <ScanIcon />
+                  <span>Scan QR / Barcode</span>
                 </button>
               </div>
               <form className="scan-strip-form" onSubmit={submitScanBar}>

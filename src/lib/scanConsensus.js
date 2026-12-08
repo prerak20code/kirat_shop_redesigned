@@ -1,16 +1,69 @@
-// Pure barcode normalization, format classification, and multi-frame consensus
-// state machine. Kept free of DOM/camera/WASM imports so it can be unit-tested
-// deterministically and shared across camera, photo, and hardware-gun adapters.
+// Pure barcode normalization, anti-noise payload validation, format
+// classification, and tiered multi-frame / cross-engine consensus state machine.
+// Kept free of DOM/camera/WASM imports so it can be unit-tested deterministically
+// and shared across native BarcodeDetector, ZXing-WASM, photo, and USB adapters.
 
-// All 2D matrix formats have built-in Reed-Solomon / error correction and can
-// be accepted on the very first valid frame.
+// Map both native BarcodeDetector snake_case names and ZXing-C++ PascalCase names
+// into one canonical format identifier.
+const FORMAT_ALIASES = {
+  qr_code: 'QRCode',
+  qrcode: 'QRCode',
+  qrcodemodel1: 'QRCodeModel1',
+  qrcodemodel2: 'QRCodeModel2',
+  micro_qr_code: 'MicroQRCode',
+  microqrcode: 'MicroQRCode',
+  rmqrcode: 'RMQRCode',
+  data_matrix: 'DataMatrix',
+  datamatrix: 'DataMatrix',
+  aztec: 'Aztec',
+  azteccode: 'AztecCode',
+  aztecrune: 'AztecRune',
+  pdf417: 'PDF417',
+  compactpdf417: 'CompactPDF417',
+  micropdf417: 'MicroPDF417',
+  maxicode: 'MaxiCode',
+  code_128: 'Code128',
+  code128: 'Code128',
+  code_39: 'Code39',
+  code39: 'Code39',
+  code39std: 'Code39Std',
+  code39ext: 'Code39Ext',
+  code32: 'Code32',
+  code_93: 'Code93',
+  code93: 'Code93',
+  codabar: 'Codabar',
+  itf: 'ITF',
+  itf14: 'ITF14',
+  ean_13: 'EAN13',
+  ean13: 'EAN13',
+  ean_8: 'EAN8',
+  ean8: 'EAN8',
+  upc_a: 'UPCA',
+  upca: 'UPCA',
+  upc_e: 'UPCE',
+  upce: 'UPCE',
+  isbn: 'ISBN',
+  databar: 'DataBar',
+  databaromni: 'DataBarOmni',
+  databarstk: 'DataBarStk',
+  databarstkomni: 'DataBarStkOmni',
+  databarltd: 'DataBarLtd',
+  databarexp: 'DataBarExp',
+  databarexpstk: 'DataBarExpStk',
+  pzn: 'PZN',
+  telepen: 'Telepen',
+  telepenalpha: 'TelepenAlpha',
+  telepennumeric: 'TelepenNumeric',
+}
+
+// All 2D matrix formats have built-in Reed-Solomon error correction and can be
+// accepted on the very first valid frame.
 const TWO_D_FORMATS = new Set([
   'QRCode',
   'QRCodeModel1',
   'QRCodeModel2',
   'MicroQRCode',
   'RMQRCode',
-  'rMQRCode',
   'DataMatrix',
   'Aztec',
   'AztecCode',
@@ -21,10 +74,9 @@ const TWO_D_FORMATS = new Set([
   'MaxiCode',
 ])
 
-// Unchecksummed or weak-check 1D formats where a single noisy camera frame can
-// occasionally misread adjacent bars. Requiring 2 agreeing frames within ~1.2s
-// prevents phantom codes while feeling instant (~140ms at 15fps).
-const CONSENSUS_REQUIRED_FORMATS = new Set([
+// Unchecksummed or weak-check 1D formats prone to single-frame false positives
+// on busy auto-parts packaging (corrugation, printed text, partial bars).
+const UNCHECKSUMMED_1D_FORMATS = new Set([
   'Codabar',
   'ITF',
   'Code39',
@@ -41,7 +93,6 @@ const FORMAT_LABELS = {
   QRCodeModel2: 'QR Code',
   MicroQRCode: 'Micro QR',
   RMQRCode: 'rMQR',
-  rMQRCode: 'rMQR',
   DataMatrix: 'Data Matrix',
   Aztec: 'Aztec',
   AztecCode: 'Aztec',
@@ -77,24 +128,126 @@ const FORMAT_LABELS = {
   TelepenNumeric: 'Telepen',
 }
 
-// Universal ZXing-C++ reader defaults for live camera frames:
-// empty `formats` enables EVERY readable 1D + 2D symbology simultaneously.
-export const CAMERA_READER_OPTIONS = {
-  formats: [],
-  tryHarder: true,
-  tryRotate: true,
-  tryInvert: true,
-  tryDownscale: true,
-  tryDenoise: false,
-  downscaleFactor: 3,
-  downscaleThreshold: 500,
-  minLineCount: 2,
-  maxNumberOfSymbols: 2,
-  textMode: 'HRI',
-}
+// Native BarcodeDetector formats to request on supported browsers (Android Chrome ML Kit)
+export const NATIVE_DETECTOR_FORMATS = [
+  'qr_code',
+  'data_matrix',
+  'aztec',
+  'pdf417',
+  'ean_13',
+  'ean_8',
+  'upc_a',
+  'upc_e',
+  'code_128',
+  'code_39',
+  'code_93',
+  'codabar',
+  'itf',
+]
 
-// Multi-pass presets for still photos (e.g. high-res 4K phone camera shots,
-// speckled paper labels, low-contrast ink, or vertical boxes).
+// Live camera cycling strategies for ZXing-C++ WASM:
+// Balances speed (~20-45ms/frame) with omnidirectional & hard-label coverage.
+export const CAMERA_WASM_STRATEGIES = [
+  {
+    name: 'center-sharp',
+    crop: 'center',
+    angleDeg: 0,
+    maxDim: 1120,
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 2,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'full-frame',
+    crop: 'full',
+    angleDeg: 0,
+    maxDim: 1024,
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 3,
+      downscaleThreshold: 500,
+      minLineCount: 2,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'grainy-contrast',
+    crop: 'full',
+    angleDeg: 0,
+    maxDim: 960,
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: true,
+      binarizer: 'GlobalHistogram',
+      downscaleFactor: 4,
+      downscaleThreshold: 450,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'diagonal-plus-30',
+    crop: 'center',
+    angleDeg: 30,
+    maxDim: 900,
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 2,
+      maxNumberOfSymbols: 2,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'diagonal-minus-30',
+    crop: 'center',
+    angleDeg: -30,
+    maxDim: 900,
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 2,
+      maxNumberOfSymbols: 2,
+      textMode: 'HRI',
+    },
+  },
+]
+
+// Multi-pass presets for still photos (high-res 4K shots, speckled thermal labels,
+// low-contrast ink, or vertical/tilted boxes).
 export const PHOTO_READER_PASSES = [
   {
     formats: [],
@@ -150,10 +303,20 @@ export const PHOTO_READER_PASSES = [
   },
 ]
 
+// Diagonal fallback angles tried on still photos if 0°/90°/180°/270° yields no match.
+export const PHOTO_ROTATION_FALLBACK_ANGLES = [30, -30, 15, -15, 45, -45]
+
+export function canonicalizeBarcodeFormat(rawFormat) {
+  const cleaned = String(rawFormat || '').trim()
+  if (!cleaned) return 'CODE'
+  const key = cleaned.toLowerCase().replace(/[\s-]+/g, '')
+  return FORMAT_ALIASES[key] || FORMAT_ALIASES[cleaned.toLowerCase()] || cleaned
+}
+
 export function formatBarcodeLabel(rawFormat) {
-  const key = String(rawFormat || '').trim()
-  if (!key) return 'Barcode'
-  return FORMAT_LABELS[key] || key
+  const canonical = canonicalizeBarcodeFormat(rawFormat)
+  if (!canonical || canonical === 'CODE') return 'Barcode'
+  return FORMAT_LABELS[canonical] || canonical
 }
 
 /**
@@ -170,12 +333,56 @@ export function stripCodabarGuards(rawCode) {
 }
 
 /**
- * Normalizes a raw decoded symbol from ZXing-WASM (or another decoder) into a
- * clean, consistent scan payload.
+ * Validates decoded payloads against format-specific anti-noise rules to prevent
+ * random phantom numbers from printed text lines, corrugated cardboard edges,
+ * or partial 1D bar fragments.
+ */
+export function isPlausibleBarcodePayload(code, canonicalFormat) {
+  if (!code || typeof code !== 'string') return false
+
+  // Reject ITF fragments shorter than 6 digits or odd-length (ITF encodes digit pairs,
+  // and 4-digit ITF is notorious for false triggers on random striped textures).
+  if (canonicalFormat === 'ITF') {
+    return /^\d{6,}$/.test(code) && code.length % 2 === 0
+  }
+  if (canonicalFormat === 'ITF14') {
+    return /^\d{14}$/.test(code)
+  }
+
+  // Codabar on auto parts/shipping labels is at least 4 payload characters.
+  if (canonicalFormat === 'Codabar') {
+    return code.length >= 4 && /^[0-9\-.$:/+]+$/.test(code)
+  }
+
+  // Code 39 without mandatory checksum: require >= 3 chars to block 1-2 char bar noise.
+  if (
+    canonicalFormat === 'Code39' ||
+    canonicalFormat === 'Code39Std' ||
+    canonicalFormat === 'Code39Ext'
+  ) {
+    return code.length >= 3
+  }
+
+  // Retail fixed-length numeric codes
+  if (canonicalFormat === 'EAN13') return /^\d{13}$/.test(code)
+  if (canonicalFormat === 'EAN8') return /^\d{8}$/.test(code)
+  if (canonicalFormat === 'UPCA') return /^\d{12}$/.test(code)
+  if (canonicalFormat === 'UPCE') return /^\d{6,8}$|^\d{12,13}$/.test(code)
+
+  // Checksummed 1D (Code 128, Code 93, DataBar, etc.): require >= 2 chars
+  if (!TWO_D_FORMATS.has(canonicalFormat)) {
+    return code.length >= 2
+  }
+
+  return code.length >= 1
+}
+
+/**
+ * Normalizes a raw decoded symbol from either native BarcodeDetector or ZXing-WASM
+ * into a clean, validated scan payload. Returns null if rejected by anti-noise rules.
  */
 export function normalizeDecodedBarcode(rawText, rawFormat = '') {
-  const format = String(rawFormat || '').trim() || 'CODE'
-  // Strip stray NUL / control bytes while keeping normal printable text
+  const format = canonicalizeBarcodeFormat(rawFormat)
   let code = String(rawText || '')
     .replace(/[\u0000-\u001F\u007F]+/g, '')
     .trim()
@@ -186,92 +393,143 @@ export function normalizeDecodedBarcode(rawText, rawFormat = '') {
     code = stripCodabarGuards(code)
   }
 
-  if (!code) return null
+  if (!isPlausibleBarcodePayload(code, format)) return null
 
   const is2D = TWO_D_FORMATS.has(format)
-  const requiresConsensus = CONSENSUS_REQUIRED_FORMATS.has(format)
+  const isUnchecksummed1D = UNCHECKSUMMED_1D_FORMATS.has(format)
 
   return {
     code,
     format,
     formatLabel: formatBarcodeLabel(format),
     is2D,
-    requiresConsensus,
+    isUnchecksummed1D,
+    requiresConsensus: !is2D,
   }
 }
 
 /**
- * Picks the strongest valid decoded result from an array of ZXing-WASM ReadResults.
+ * Picks the strongest valid decoded result from an array of ZXing-WASM or native
+ * BarcodeDetector results. Prefers 2D > checksummed 1D > unchecksummed 1D.
  */
 export function pickBestReadResult(results) {
   if (!Array.isArray(results) || results.length === 0) return null
-  const valid = results.filter((r) => r && r.isValid !== false && String(r.text || '').trim())
-  if (valid.length === 0) return null
-  // Prefer 2D or checksummed formats if multiple symbols appear in the same frame
-  const sorted = valid.slice().sort((a, b) => {
-    const aNeeds = CONSENSUS_REQUIRED_FORMATS.has(a.format) ? 1 : 0
-    const bNeeds = CONSENSUS_REQUIRED_FORMATS.has(b.format) ? 1 : 0
-    if (aNeeds !== bNeeds) return aNeeds - bNeeds
-    return String(b.text || '').length - String(a.text || '').length
+
+  const candidates = []
+  for (const r of results) {
+    if (!r || r.isValid === false) continue
+    const rawText = r.text ?? r.rawValue ?? ''
+    const rawFormat = r.format ?? ''
+    const normalized = normalizeDecodedBarcode(rawText, rawFormat)
+    if (normalized) candidates.push(normalized)
+  }
+
+  if (candidates.length === 0) return null
+
+  candidates.sort((a, b) => {
+    const rank = (x) => (x.is2D ? 0 : x.isUnchecksummed1D ? 2 : 1)
+    const rDiff = rank(a) - rank(b)
+    if (rDiff !== 0) return rDiff
+    return b.code.length - a.code.length
   })
-  return normalizeDecodedBarcode(sorted[0].text, sorted[0].format)
+
+  return candidates[0]
 }
 
 /**
- * Stateful frame-consensus & repeat-cooldown filter for live camera scanning.
+ * Tiered frame-consensus & cross-engine corroboration filter for live camera scans:
+ * - 2D Matrix (QR, DataMatrix, Aztec, PDF417): accepted immediately (1 read).
+ * - Checksummed 1D (Code 128, Code 93, EAN, UPC, DataBar): requires 2 reads
+ *   within window, or immediate accept if both native & wasm engines agree.
+ * - Unchecksummed 1D (Codabar, Code 39, ITF): requires 3 reads within window,
+ *   or 2 reads if both native & wasm engines agree — preventing random numbers.
  */
 export function createScanConsensus({
-  consensusWindowMs = 1200,
-  requiredReads = 2,
-  repeatCooldownMs = 1400,
+  consensusWindowMs = 1400,
+  checksummed1DReads = 2,
+  unchecksummed1DReads = 3,
+  repeatCooldownMs = 1500,
 } = {}) {
-  let pending = { code: '', format: '', count: 0, lastAt: 0 }
+  let pending = { code: '', format: '', count: 0, lastAt: 0, engines: new Set() }
   let lastAccepted = { code: '', at: 0 }
 
+  function codesEquivalent(a, b) {
+    if (!a || !b) return false
+    if (a === b) return true
+    // Native BarcodeDetector reports UPC-A as 12 digits while ZXing-C++ reports
+    // it as 0-prefixed 13-digit EAN-13. Treat them as the same physical barcode.
+    if (/^\d{12}$/.test(a) && b === `0${a}`) return true
+    if (/^\d{12}$/.test(b) && a === `0${b}`) return true
+    return false
+  }
+
   function reset() {
-    pending = { code: '', format: '', count: 0, lastAt: 0 }
+    pending = { code: '', format: '', count: 0, lastAt: 0, engines: new Set() }
     lastAccepted = { code: '', at: 0 }
   }
 
-  function push(rawText, rawFormat, now = Date.now(), source = 'camera') {
+  function push(
+    rawText,
+    rawFormat,
+    now = Date.now(),
+    source = 'camera',
+    engine = 'wasm'
+  ) {
     const normalized = normalizeDecodedBarcode(rawText, rawFormat)
     if (!normalized) return { status: 'ignored' }
 
     if (
-      lastAccepted.code === normalized.code &&
+      codesEquivalent(lastAccepted.code, normalized.code) &&
       now - lastAccepted.at < repeatCooldownMs
     ) {
-      return { status: 'cooldown', payload: { ...normalized, source } }
+      return { status: 'cooldown', payload: { ...normalized, source, engine } }
     }
 
-    if (!normalized.requiresConsensus || requiredReads <= 1) {
-      pending = { code: '', format: '', count: 0, lastAt: 0 }
+    // 2D codes have built-in Reed-Solomon error correction -> accept immediately
+    if (normalized.is2D) {
+      pending = { code: '', format: '', count: 0, lastAt: 0, engines: new Set() }
       lastAccepted = { code: normalized.code, at: now }
-      return { status: 'accepted', payload: { ...normalized, source } }
+      return { status: 'accepted', payload: { ...normalized, source, engine } }
     }
 
+    // Track agreeing reads within the consensus window
     if (
-      pending.code === normalized.code &&
+      codesEquivalent(pending.code, normalized.code) &&
       now - pending.lastAt <= consensusWindowMs
     ) {
       pending.count += 1
       pending.lastAt = now
+      pending.engines.add(engine)
     } else {
       pending = {
         code: normalized.code,
         format: normalized.format,
         count: 1,
         lastAt: now,
+        engines: new Set([engine]),
       }
     }
 
-    if (pending.count >= requiredReads) {
-      pending = { code: '', format: '', count: 0, lastAt: 0 }
+    const hasCrossEngineAgreement = pending.engines.size >= 2
+    const targetReads = normalized.isUnchecksummed1D
+      ? hasCrossEngineAgreement
+        ? Math.max(2, unchecksummed1DReads - 1)
+        : unchecksummed1DReads
+      : hasCrossEngineAgreement
+        ? 1
+        : checksummed1DReads
+
+    if (pending.count >= targetReads) {
+      pending = { code: '', format: '', count: 0, lastAt: 0, engines: new Set() }
       lastAccepted = { code: normalized.code, at: now }
-      return { status: 'accepted', payload: { ...normalized, source } }
+      return { status: 'accepted', payload: { ...normalized, source, engine } }
     }
 
-    return { status: 'verifying', payload: { ...normalized, source } }
+    return {
+      status: 'verifying',
+      progress: { current: pending.count, needed: targetReads },
+      payload: { ...normalized, source, engine },
+    }
   }
 
   return { push, reset }

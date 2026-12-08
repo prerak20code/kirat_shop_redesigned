@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { RegMark } from '../components/Bits'
+import { RegMark, ScanIcon } from '../components/Bits'
 import ScannerModal from '../components/ScannerModal'
 import QuickRegisterModal from '../components/QuickRegisterModal'
 import BillReceiptModal from '../components/BillReceiptModal'
@@ -282,13 +282,14 @@ export default function StockOutPage({ data, actions }) {
                 </span>
                 <button
                   type="button"
-                  className="quick-action quick-action-primary"
+                  className="quick-action quick-action-primary scan-trigger-btn"
                   onClick={() => {
                     setScannerFeedback(null)
                     setScannerOpen(true)
                   }}
                 >
-                  Scan to Bill (Camera)
+                  <ScanIcon />
+                  <span>Scan to Bill (Camera)</span>
                 </button>
               </div>
 

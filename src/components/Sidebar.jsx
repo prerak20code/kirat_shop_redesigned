@@ -59,6 +59,8 @@ export default function Sidebar({ activeTab, onChangeTab, saveStatus }) {
                 key={t.key}
                 className={t.key === activeTab ? 'active' : ''}
                 onClick={() => onChangeTab(t.key)}
+                aria-label={t.label}
+                title={t.label}
                 aria-current={t.key === activeTab ? 'page' : undefined}
               >
                 <span className="nav-icon-wrap"><NavIcon name={t.icon} /></span>

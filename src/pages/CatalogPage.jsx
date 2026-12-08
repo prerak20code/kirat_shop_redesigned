@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { RegMark, DimLine } from '../components/Bits'
+import { RegMark, DimLine, ScanIcon } from '../components/Bits'
 import ScannerModal from '../components/ScannerModal'
 import QuickRegisterModal from '../components/QuickRegisterModal'
 import QRLabelModal from '../components/QRLabelModal'
@@ -112,13 +112,14 @@ export default function CatalogPage({ data, actions }) {
           </button>
           <button
             type="button"
-            className="quick-action quick-action-primary"
+            className="quick-action quick-action-primary scan-trigger-btn"
             onClick={() => {
               setScanBanner(null)
               setScannerMode('register')
             }}
           >
-            Scan new box
+            <ScanIcon />
+            <span>Scan new box</span>
           </button>
           <div className="sheet-tag">CATALOGUE / {data.variants.length} VARIANTS</div>
         </div>
@@ -206,20 +207,23 @@ export default function CatalogPage({ data, actions }) {
                   onChange={(e) => setVBarcode(e.target.value)}
                   placeholder="Scan box code or generate shop QR"
                 />
-                <button
-                  type="button"
-                  className="ghost"
-                  onClick={() => setScannerMode('field')}
-                >
-                  Scan
-                </button>
-                <button
-                  type="button"
-                  className="ghost"
-                  onClick={() => setVBarcode(generateShopBarcode(data.variants))}
-                >
-                  Generate
-                </button>
+                <div className="input-action-pair">
+                  <button
+                    type="button"
+                    className="ghost input-scan-btn"
+                    onClick={() => setScannerMode('field')}
+                  >
+                    <ScanIcon />
+                    <span>Scan</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => setVBarcode(generateShopBarcode(data.variants))}
+                  >
+                    Generate
+                  </button>
+                </div>
               </div>
               <div className="row">
                 <div>

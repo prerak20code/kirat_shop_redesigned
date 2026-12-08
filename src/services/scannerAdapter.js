@@ -1,8 +1,10 @@
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader'
 import readerWasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url'
 import {
-  CAMERA_READER_OPTIONS,
+  CAMERA_WASM_STRATEGIES,
+  NATIVE_DETECTOR_FORMATS,
   PHOTO_READER_PASSES,
+  PHOTO_ROTATION_FALLBACK_ANGLES,
   createScanConsensus,
   pickBestReadResult,
 } from '../lib/scanConsensus'
@@ -30,37 +32,171 @@ export function ensureScannerEngineReady() {
   return wasmReadyPromise
 }
 
+// Create native BarcodeDetector when available (Android Chrome ML Kit / macOS Vision).
+// Reads 1D & 2D codes at arbitrary 0°-360° angles using hardware acceleration.
+async function createNativeDetector() {
+  if (typeof window === 'undefined' || typeof window.BarcodeDetector !== 'function') {
+    return null
+  }
+  try {
+    let formats = NATIVE_DETECTOR_FORMATS
+    if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+      const supported = await window.BarcodeDetector.getSupportedFormats()
+      const filtered = NATIVE_DETECTOR_FORMATS.filter((f) => supported.includes(f))
+      if (filtered.length === 0) return null
+      formats = filtered
+    }
+    return new window.BarcodeDetector({ formats })
+  } catch {
+    return null
+  }
+}
+
 // Human-readable summary of all symbologies supported by the universal reader.
 export const SUPPORTED_FORMATS_SUMMARY =
-  'All 1D & 2D: QR, DataMatrix, EAN/UPC, Code 128/39/93, Codabar, ITF, DataBar, PDF417, Aztec'
+  'All 1D & 2D (0°–360°): QR, DataMatrix, EAN/UPC, Code 128/39/93, Codabar, ITF, DataBar, PDF417, Aztec'
 
 /**
- * Decodes any 1D or 2D barcode from an uploaded photo / File / Blob using
- * multi-pass ZXing-C++ (standard, aggressive 4x downscale for 4K/grainy labels,
- * global histogram, and fixed threshold). Handles any rotation automatically.
+ * Helper: renders a source image/video frame onto a canvas, optionally cropped
+ * to center and/or rotated by `angleDeg` (for diagonal barcode fallback).
+ */
+function renderFrameToCanvas(canvas, ctx, source, sourceW, sourceH, { crop = 'full', angleDeg = 0, maxDim = 1024 }) {
+  let sx = 0
+  let sy = 0
+  let sw = sourceW
+  let sh = sourceH
+
+  if (crop === 'center') {
+    // Generous balanced crop works for both portrait and landscape phones
+    sw = Math.floor(sourceW * 0.86)
+    sh = Math.floor(sourceH * 0.72)
+    sx = Math.floor((sourceW - sw) / 2)
+    sy = Math.floor((sourceH - sh) / 2)
+  }
+
+  const scale = Math.min(1, maxDim / Math.max(sw, sh))
+  const dw = Math.max(1, Math.round(sw * scale))
+  const dh = Math.max(1, Math.round(sh * scale))
+
+  if (!angleDeg) {
+    if (canvas.width !== dw || canvas.height !== dh) {
+      canvas.width = dw
+      canvas.height = dh
+    }
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, dw, dh)
+    return ctx.getImageData(0, 0, dw, dh)
+  }
+
+  const rad = (angleDeg * Math.PI) / 180
+  const cos = Math.abs(Math.cos(rad))
+  const sin = Math.abs(Math.sin(rad))
+  const rw = Math.max(1, Math.ceil(dw * cos + dh * sin))
+  const rh = Math.max(1, Math.ceil(dw * sin + dh * cos))
+
+  if (canvas.width !== rw || canvas.height !== rh) {
+    canvas.width = rw
+    canvas.height = rh
+  }
+
+  ctx.save()
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, rw, rh)
+  ctx.translate(rw / 2, rh / 2)
+  ctx.rotate(rad)
+  ctx.drawImage(source, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh)
+  ctx.restore()
+
+  return ctx.getImageData(0, 0, rw, rh)
+}
+
+/**
+ * Decodes any 1D or 2D barcode from an uploaded photo / File / Blob using:
+ * 1) Native ML Kit BarcodeDetector (when available on Android Chrome)
+ * 2) Multi-pass ZXing-C++ WASM (standard, 4x grainy downscale, GlobalHistogram, FixedThreshold)
+ * 3) Diagonal rotated canvas passes (±15°/±30°/±45°) for slanted labels.
  */
 export async function scanImageFile(fileOrBlob) {
   if (!fileOrBlob) return null
-  await ensureScannerEngineReady()
 
+  let bitmap = null
+  try {
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(fileOrBlob)
+    }
+  } catch {
+    bitmap = null
+  }
+
+  // Pass 0: Native ML Kit BarcodeDetector on the full bitmap (fast, 360° omnidirectional)
+  if (bitmap) {
+    try {
+      const nativeDetector = await createNativeDetector()
+      if (nativeDetector) {
+        const nativeResults = await nativeDetector.detect(bitmap)
+        const bestNative = pickBestReadResult(nativeResults)
+        if (bestNative) {
+          bitmap.close?.()
+          return { ...bestNative, source: 'photo', engine: 'native' }
+        }
+      }
+    } catch {
+      // Fall through to ZXing-WASM multi-pass
+    }
+  }
+
+  // Pass 1-4: Direct ZXing-C++ WASM multi-pass (handles 0°/90°/180°/270°, 4K grainy photos, inverted)
+  await ensureScannerEngineReady()
   for (const passOptions of PHOTO_READER_PASSES) {
     try {
       const results = await readBarcodes(fileOrBlob, passOptions)
       const best = pickBestReadResult(results)
       if (best) {
-        return { ...best, source: 'photo' }
+        bitmap?.close?.()
+        return { ...best, source: 'photo', engine: 'wasm' }
       }
     } catch {
       // Try next binarizer/downscale pass
     }
   }
+
+  // Pass 5: Diagonal rotation fallback for tilted/slanted barcodes in static photos
+  if (bitmap && typeof document !== 'undefined') {
+    try {
+      const canvas = document.createElement('canvas')
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (ctx) {
+        for (const angleDeg of PHOTO_ROTATION_FALLBACK_ANGLES) {
+          const imageData = renderFrameToCanvas(
+            canvas,
+            ctx,
+            bitmap,
+            bitmap.width,
+            bitmap.height,
+            { crop: 'full', angleDeg, maxDim: 1200 }
+          )
+          const results = await readBarcodes(imageData, PHOTO_READER_PASSES[0])
+          const best = pickBestReadResult(results)
+          if (best) {
+            bitmap.close?.()
+            return { ...best, source: 'photo', engine: 'wasm' }
+          }
+        }
+      }
+    } catch {
+      // Ignore rotated fallback error
+    }
+  }
+
+  bitmap?.close?.()
   return null
 }
 
 /**
- * Decoupled universal camera scanner adapter powered by ZXing-C++ (WASM).
- * Emits normalized `{ code, format, formatLabel, is2D, source }` payloads.
- * Reads all 1D linear and 2D matrix symbologies in any orientation (0°/90°/180°/270°).
+ * Decoupled universal dual-engine camera scanner adapter.
+ * Combines Android Chrome native ML Kit BarcodeDetector (0°-360° hardware) with
+ * offline ZXing-C++ WASM cycling across sharp crop, full frame, grainy contrast,
+ * and ±30° diagonal passes. Enforces tiered/cross-engine consensus to prevent
+ * random phantom numbers.
  */
 export function createCameraScannerAdapter({
   elementId,
@@ -72,20 +208,48 @@ export function createCameraScannerAdapter({
   let stream = null
   let videoEl = null
   let videoTrack = null
+  let nativeDetector = null
+  let wasmReady = false
   let running = false
   let loopTimer = null
   let decodingFrame = false
-  let frameIndex = 0
+  let strategyIndex = 0
+  let consecutiveDecodeErrors = 0
+
   let torchOn = false
   let torchSupported = false
+  let zoomInfo = { supported: false, min: 1, max: 1, step: 0.1, value: 1 }
+  let focusSupported = false
 
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   const consensus = createScanConsensus({
-    consensusWindowMs: 1200,
-    requiredReads: 2,
-    repeatCooldownMs: 1400,
+    consensusWindowMs: 1400,
+    checksummed1DReads: 2,
+    unchecksummed1DReads: 3,
+    repeatCooldownMs: 1500,
   })
+
+  function emitCapabilities() {
+    onCapabilities?.({
+      torchSupported,
+      torchOn,
+      zoomSupported: zoomInfo.supported,
+      zoomMin: zoomInfo.min,
+      zoomMax: zoomInfo.max,
+      zoomStep: zoomInfo.step,
+      zoomValue: zoomInfo.value,
+      focusSupported,
+      activeEngines:
+        nativeDetector && wasmReady
+          ? 'dual'
+          : nativeDetector
+            ? 'native'
+            : wasmReady
+              ? 'wasm'
+              : 'none',
+    })
+  }
 
   async function listCameras() {
     try {
@@ -107,13 +271,59 @@ export function createCameraScannerAdapter({
     try {
       await videoTrack.applyConstraints({ advanced: [{ torch: Boolean(enabled) }] })
       torchOn = Boolean(enabled)
+      emitCapabilities()
       return torchOn
     } catch {
       return torchOn
     }
   }
 
-  function scheduleNextFrame(delayMs = 70) {
+  async function setZoom(level) {
+    if (!videoTrack || !zoomInfo.supported) return zoomInfo.value
+    const clamped = Math.min(zoomInfo.max, Math.max(zoomInfo.min, Number(level) || 1))
+    try {
+      await videoTrack.applyConstraints({ advanced: [{ zoom: clamped }] })
+      zoomInfo = { ...zoomInfo, value: clamped }
+      emitCapabilities()
+      return clamped
+    } catch {
+      return zoomInfo.value
+    }
+  }
+
+  async function triggerFocus() {
+    if (!videoTrack || !focusSupported) return false
+    try {
+      const caps = videoTrack.getCapabilities?.()
+      if (Array.isArray(caps?.focusMode)) {
+        if (caps.focusMode.includes('single-shot')) {
+          await videoTrack.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] })
+        }
+        if (caps.focusMode.includes('continuous')) {
+          await videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] })
+        }
+        return true
+      }
+    } catch {
+      // Focus pulse is best-effort
+    }
+    return false
+  }
+
+  function handleEngineCandidate(best, engine) {
+    if (!best || !running) return false
+    const verdict = consensus.push(best.code, best.format, Date.now(), 'camera', engine)
+    if (verdict.status === 'accepted') {
+      onScan?.(verdict.payload)
+      return true
+    }
+    if (verdict.status === 'verifying') {
+      onCandidate?.({ ...verdict.payload, progress: verdict.progress })
+    }
+    return false
+  }
+
+  function scheduleNextFrame(delayMs = 55) {
     if (!running) return
     clearTimeout(loopTimer)
     loopTimer = setTimeout(scanLoopTick, delayMs)
@@ -128,59 +338,60 @@ export function createCameraScannerAdapter({
 
     decodingFrame = true
     try {
-      const vw = videoEl.videoWidth
-      const vh = videoEl.videoHeight
+      let accepted = false
 
-      // Alternate between a crisp center crop (ideal for small/dense 1D box labels)
-      // and the full frame (ideal for wide, vertical, or off-center labels).
-      const useCenterCrop = frameIndex % 2 === 0
-      frameIndex += 1
-
-      let sx = 0
-      let sy = 0
-      let sw = vw
-      let sh = vh
-
-      if (useCenterCrop) {
-        sw = Math.floor(vw * 0.88)
-        sh = Math.floor(vh * 0.64)
-        sx = Math.floor((vw - sw) / 2)
-        sy = Math.floor((vh - sh) / 2)
-      }
-
-      // Cap processing dimension to keep WASM decode fast (~20-40ms) while
-      // retaining enough resolution for thin 1D bars (Code 39/93/128/Codabar).
-      const maxDim = useCenterCrop ? 1024 : 960
-      const scale = Math.min(1, maxDim / Math.max(sw, sh))
-      const dw = Math.max(1, Math.round(sw * scale))
-      const dh = Math.max(1, Math.round(sh * scale))
-
-      if (canvas.width !== dw || canvas.height !== dh) {
-        canvas.width = dw
-        canvas.height = dh
-      }
-
-      ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, dw, dh)
-      const imageData = ctx.getImageData(0, 0, dw, dh)
-
-      const results = await readBarcodes(imageData, CAMERA_READER_OPTIONS)
-      if (!running) return
-
-      const best = pickBestReadResult(results)
-      if (best) {
-        const verdict = consensus.push(best.code, best.format, Date.now(), 'camera')
-        if (verdict.status === 'accepted') {
-          onScan?.(verdict.payload)
-        } else if (verdict.status === 'verifying') {
-          onCandidate?.(verdict.payload)
+      // 1) Native ML Kit BarcodeDetector (fast hardware 360° scan directly on video)
+      if (nativeDetector) {
+        try {
+          const nativeResults = await nativeDetector.detect(videoEl)
+          if (!running) return
+          const bestNative = pickBestReadResult(nativeResults)
+          if (bestNative) {
+            accepted = handleEngineCandidate(bestNative, 'native')
+          }
+          consecutiveDecodeErrors = 0
+        } catch {
+          // Continue with WASM engine
         }
       }
-    } catch {
-      // Ignore individual frame decode failures and continue scanning
+
+      // 2) Offline ZXing-C++ WASM cycling across sharp crop, full frame, grainy contrast, and ±30° diagonal
+      if (!accepted && wasmReady && running) {
+        const strategy = CAMERA_WASM_STRATEGIES[strategyIndex % CAMERA_WASM_STRATEGIES.length]
+        strategyIndex += 1
+
+        try {
+          const imageData = renderFrameToCanvas(
+            canvas,
+            ctx,
+            videoEl,
+            videoEl.videoWidth,
+            videoEl.videoHeight,
+            strategy
+          )
+          const wasmResults = await readBarcodes(imageData, strategy.readerOptions)
+          if (!running) return
+          const bestWasm = pickBestReadResult(wasmResults)
+          if (bestWasm) {
+            handleEngineCandidate(bestWasm, 'wasm')
+          }
+          consecutiveDecodeErrors = 0
+        } catch (err) {
+          consecutiveDecodeErrors += 1
+          if (consecutiveDecodeErrors >= 10 && !nativeDetector) {
+            onError?.(
+              err?.message ||
+                'Barcode engine encountered an unexpected error. Try reloading or using "Scan photo".'
+            )
+            await stop()
+            return
+          }
+        }
+      }
     } finally {
       decodingFrame = false
       if (running) {
-        scheduleNextFrame(65)
+        scheduleNextFrame(55)
       }
     }
   }
@@ -188,7 +399,8 @@ export function createCameraScannerAdapter({
   async function start(cameraId) {
     await stop()
     consensus.reset()
-    frameIndex = 0
+    strategyIndex = 0
+    consecutiveDecodeErrors = 0
 
     if (!navigator.mediaDevices?.getUserMedia) {
       const msg =
@@ -205,9 +417,26 @@ export function createCameraScannerAdapter({
     }
 
     try {
-      await ensureScannerEngineReady()
+      // Boot both engines in parallel — if WASM fails but native works (or vice versa),
+      // scanning still succeeds cleanly; if both fail, surface a real error immediately.
+      const [nativeInstance, wasmOk] = await Promise.all([
+        createNativeDetector(),
+        ensureScannerEngineReady()
+          .then(() => true)
+          .catch(() => false),
+      ])
 
-      const videoConstraints = cameraId
+      nativeDetector = nativeInstance
+      wasmReady = wasmOk
+
+      if (!nativeDetector && !wasmReady) {
+        throw new Error(
+          'Barcode decoder engine failed to initialize. Refresh the page or use manual / USB entry below.'
+        )
+      }
+
+      const useSpecificDevice = cameraId && cameraId !== 'auto'
+      const videoConstraints = useSpecificDevice
         ? {
             deviceId: { exact: cameraId },
             width: { ideal: 1920, min: 640 },
@@ -227,23 +456,39 @@ export function createCameraScannerAdapter({
       videoTrack = stream.getVideoTracks()[0] || null
       torchOn = false
       torchSupported = false
+      zoomInfo = { supported: false, min: 1, max: 1, step: 0.1, value: 1 }
+      focusSupported = false
 
       if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
         try {
           const caps = videoTrack.getCapabilities()
+          const settings = videoTrack.getSettings?.() || {}
           torchSupported = Boolean(caps && caps.torch)
-          // Enable continuous autofocus if the device camera supports it
-          if (Array.isArray(caps?.focusMode) && caps.focusMode.includes('continuous')) {
-            await videoTrack.applyConstraints({
-              advanced: [{ focusMode: 'continuous' }],
-            })
+
+          if (caps?.zoom && typeof caps.zoom.max === 'number' && caps.zoom.max > caps.zoom.min) {
+            zoomInfo = {
+              supported: true,
+              min: caps.zoom.min || 1,
+              max: caps.zoom.max,
+              step: caps.zoom.step || 0.1,
+              value: settings.zoom || caps.zoom.min || 1,
+            }
+          }
+
+          if (Array.isArray(caps?.focusMode) && caps.focusMode.length > 0) {
+            focusSupported = true
+            if (caps.focusMode.includes('continuous')) {
+              await videoTrack.applyConstraints({
+                advanced: [{ focusMode: 'continuous' }],
+              })
+            }
           }
         } catch {
           // Camera capability tuning is strictly best-effort
         }
       }
 
-      onCapabilities?.({ torchSupported, torchOn })
+      emitCapabilities()
 
       host.innerHTML = ''
       videoEl = document.createElement('video')
@@ -256,7 +501,7 @@ export function createCameraScannerAdapter({
 
       await videoEl.play()
       running = true
-      scheduleNextFrame(120)
+      scheduleNextFrame(100)
     } catch (err) {
       await stop()
       const message =
@@ -264,7 +509,9 @@ export function createCameraScannerAdapter({
           ? 'Camera permission denied. Allow camera access, use "Scan photo", or enter a code below.'
           : err?.name === 'NotFoundError'
             ? 'No camera found on this device. Use "Scan photo" or a USB scanner below.'
-            : err?.message || 'Could not access camera.'
+            : err?.name === 'OverconstrainedError'
+              ? 'Selected camera lens is unavailable. Switch back to "Auto (Main rear camera)".'
+              : err?.message || 'Could not access camera.'
       onError?.(message)
       throw new Error(message)
     }
@@ -286,6 +533,8 @@ export function createCameraScannerAdapter({
     }
     torchOn = false
     torchSupported = false
+    zoomInfo = { supported: false, min: 1, max: 1, step: 0.1, value: 1 }
+    focusSupported = false
     videoTrack = null
 
     if (stream) {
@@ -321,6 +570,8 @@ export function createCameraScannerAdapter({
     start,
     stop,
     setTorch,
+    setZoom,
+    triggerFocus,
     isRunning: () => running,
   }
 }

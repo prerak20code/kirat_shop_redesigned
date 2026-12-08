@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { RegMark, Badge } from '../components/Bits'
+import { RegMark, Badge, ScanIcon } from '../components/Bits'
 import Gauge from '../components/Gauge'
 import HeroDiagram from '../components/HeroDiagram'
 import ScannerModal from '../components/ScannerModal'
@@ -118,10 +118,11 @@ export default function InventoryPage({ data }) {
             </div>
             <button
               type="button"
-              className="quick-action quick-action-secondary"
+              className="quick-action quick-action-primary scan-trigger-btn"
               onClick={() => setScannerOpen(true)}
             >
-              Scan to check
+              <ScanIcon />
+              <span>Scan to check</span>
             </button>
           </div>
           <div className="table-wrap">
