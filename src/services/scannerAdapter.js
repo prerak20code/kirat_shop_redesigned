@@ -1,13 +1,25 @@
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader'
 import readerWasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url'
 import {
-  CAMERA_WASM_STRATEGIES,
+  CAMERA_FALLBACK_STRATEGIES,
+  CAMERA_FAST_STRATEGIES,
   NATIVE_DETECTOR_FORMATS,
   PHOTO_READER_PASSES,
   PHOTO_ROTATION_FALLBACK_ANGLES,
   createScanConsensus,
   pickBestReadResult,
 } from '../lib/scanConsensus'
+import {
+  adaptiveThresholdImageData,
+  cropImageData,
+  decodeImageDataProgressive,
+  detectBarcodeRegions,
+  enhanceContrastImageData,
+  invertImageData,
+  rotateRightAngleImageData,
+  scaleImageData,
+  sharpenImageData,
+} from '../lib/barcodeImagePreprocess'
 
 // Configure ZXing-C++ WebAssembly once to load the locally bundled .wasm file
 // (zero CDN dependency — works offline, in iframes, and under GitHub Pages subpaths).
@@ -58,9 +70,17 @@ export const SUPPORTED_FORMATS_SUMMARY =
 
 /**
  * Helper: renders a source image/video frame onto a canvas, optionally cropped
- * to center and/or rotated by `angleDeg` (for diagonal barcode fallback).
+ * to center and/or rotated by `angleDeg`. Right-angle rotations (90°/180°/270°)
+ * are applied via lossless pixel rotation for sharp bar edges.
  */
-function renderFrameToCanvas(canvas, ctx, source, sourceW, sourceH, { crop = 'full', angleDeg = 0, maxDim = 1024 }) {
+function renderFrameToCanvas(
+  canvas,
+  ctx,
+  source,
+  sourceW,
+  sourceH,
+  { crop = 'full', angleDeg = 0, maxDim = 1024 }
+) {
   let sx = 0
   let sy = 0
   let sw = sourceW
@@ -74,17 +94,19 @@ function renderFrameToCanvas(canvas, ctx, source, sourceW, sourceH, { crop = 'fu
     sy = Math.floor((sourceH - sh) / 2)
   }
 
-  const scale = Math.min(1, maxDim / Math.max(sw, sh))
+  const scale = maxDim > 0 ? Math.min(1, maxDim / Math.max(sw, sh)) : 1
   const dw = Math.max(1, Math.round(sw * scale))
   const dh = Math.max(1, Math.round(sh * scale))
 
-  if (!angleDeg) {
+  const normAngle = ((angleDeg % 360) + 360) % 360
+  if (normAngle === 0 || normAngle === 90 || normAngle === 180 || normAngle === 270) {
     if (canvas.width !== dw || canvas.height !== dh) {
       canvas.width = dw
       canvas.height = dh
     }
     ctx.drawImage(source, sx, sy, sw, sh, 0, 0, dw, dh)
-    return ctx.getImageData(0, 0, dw, dh)
+    const raw = ctx.getImageData(0, 0, dw, dh)
+    return normAngle === 0 ? raw : rotateRightAngleImageData(raw, normAngle)
   }
 
   const rad = (angleDeg * Math.PI) / 180
@@ -110,93 +132,294 @@ function renderFrameToCanvas(canvas, ctx, source, sourceW, sourceH, { crop = 'fu
 }
 
 /**
- * Decodes any 1D or 2D barcode from an uploaded photo / File / Blob using:
- * 1) Native ML Kit BarcodeDetector (when available on Android Chrome)
- * 2) Multi-pass ZXing-C++ WASM (standard, 4x grainy downscale, GlobalHistogram, FixedThreshold)
- * 3) Diagonal rotated canvas passes (±15°/±30°/±45°) for slanted labels.
+ * Loads an uploaded File or Blob into a drawable source (`ImageBitmap` preferred,
+ * falling back to `HTMLImageElement`) while preserving original pixel dimensions.
  */
-export async function scanImageFile(fileOrBlob) {
-  if (!fileOrBlob) return null
-
-  let bitmap = null
+async function loadDrawableImage(fileOrBlob) {
   try {
     if (typeof createImageBitmap === 'function') {
-      bitmap = await createImageBitmap(fileOrBlob)
+      const bitmap = await createImageBitmap(fileOrBlob)
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        cleanup: () => bitmap.close?.(),
+      }
     }
   } catch {
-    bitmap = null
+    // Fall back to Image + ObjectURL below
   }
 
-  // Pass 0: Native ML Kit BarcodeDetector on the full bitmap (fast, 360° omnidirectional)
-  if (bitmap) {
-    try {
-      const nativeDetector = await createNativeDetector()
-      if (nativeDetector) {
-        const nativeResults = await nativeDetector.detect(bitmap)
+  if (typeof Image === 'undefined' || typeof URL === 'undefined') {
+    return null
+  }
+
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(fileOrBlob)
+    const img = new Image()
+    img.onload = () => {
+      resolve({
+        source: img,
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        cleanup: () => URL.revokeObjectURL(url),
+      })
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      resolve(null)
+    }
+    img.src = url
+  })
+}
+
+/**
+ * Draws a processed RGBA ImageData buffer onto a scratch canvas so native
+ * BarcodeDetector (when available) can also inspect enhanced/inverted/ROI frames.
+ */
+function putImageDataOnCanvas(canvas, ctx, imageData) {
+  if (!canvas || !ctx || typeof ImageData === 'undefined') return false
+  if (canvas.width !== imageData.width || canvas.height !== imageData.height) {
+    canvas.width = imageData.width
+    canvas.height = imageData.height
+  }
+  const pixels =
+    imageData.data instanceof Uint8ClampedArray
+      ? imageData.data
+      : new Uint8ClampedArray(imageData.data)
+  ctx.putImageData(new ImageData(pixels, imageData.width, imageData.height), 0, 0)
+  return true
+}
+
+/**
+ * Decodes any 1D or 2D barcode from an uploaded photo / File / Blob using a
+ * progressive pipeline that preserves original dimensions on normal scans and
+ * escalates cleanly for difficult automotive packaging:
+ * 0) Native ML Kit BarcodeDetector on original image (when available)
+ * 1) Direct multi-pass ZXing-C++ WASM on original file (zero extra processing)
+ * 2) Progressive ImageData pipeline: 90°/270°/180° rotations, explicit inversion,
+ *    contrast stretching, integral-image adaptive thresholding, gradient ROI
+ *    cropping (preserving quiet zones) + upscaling & sharpening, and red-channel
+ *    dark-blue extraction (plus overlapping tile upscales in `enhanced` mode)
+ * 3) Diagonal rotation fallback (±15°/±30°/±45°, normal & inverted/adaptive).
+ */
+export async function scanImageFile(fileOrBlob, { enhanced = false } = {}) {
+  if (!fileOrBlob) return null
+
+  const loaded = await loadDrawableImage(fileOrBlob)
+  const nativeDetector = await createNativeDetector()
+
+  try {
+    // Pass 0: Native ML Kit BarcodeDetector on the full original image (fast, 360°)
+    if (loaded && nativeDetector) {
+      try {
+        const nativeResults = await nativeDetector.detect(loaded.source)
         const bestNative = pickBestReadResult(nativeResults)
         if (bestNative) {
-          bitmap.close?.()
-          return { ...bestNative, source: 'photo', engine: 'native' }
+          return { ...bestNative, source: 'photo', engine: 'native', pass: 'native-original' }
         }
+      } catch {
+        // Fall through to ZXing-WASM multi-pass
       }
-    } catch {
-      // Fall through to ZXing-WASM multi-pass
     }
-  }
 
-  // Pass 1-4: Direct ZXing-C++ WASM multi-pass (handles 0°/90°/180°/270°, 4K grainy photos, inverted)
-  await ensureScannerEngineReady()
-  for (const passOptions of PHOTO_READER_PASSES) {
-    try {
-      const results = await readBarcodes(fileOrBlob, passOptions)
-      const best = pickBestReadResult(results)
-      if (best) {
-        bitmap?.close?.()
-        return { ...best, source: 'photo', engine: 'wasm' }
+    // Pass 1: Direct ZXing-C++ WASM on the unmodified original file/blob
+    await ensureScannerEngineReady()
+    const directPasses = enhanced ? [PHOTO_READER_PASSES[0]] : PHOTO_READER_PASSES
+    for (const passOptions of directPasses) {
+      try {
+        const results = await readBarcodes(fileOrBlob, passOptions)
+        const best = pickBestReadResult(results)
+        if (best) {
+          return { ...best, source: 'photo', engine: 'wasm', pass: 'original' }
+        }
+      } catch {
+        // Try next pass
       }
-    } catch {
-      // Try next binarizer/downscale pass
     }
-  }
 
-  // Pass 5: Diagonal rotation fallback for tilted/slanted barcodes in static photos
-  if (bitmap && typeof document !== 'undefined') {
-    try {
+    // Pass 2: Comprehensive progressive pixel-preprocessing pipeline
+    if (loaded && typeof document !== 'undefined') {
       const canvas = document.createElement('canvas')
       const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      const scratchCanvas = nativeDetector ? document.createElement('canvas') : null
+      const scratchCtx = scratchCanvas?.getContext('2d', { willReadFrequently: true }) || null
+
       if (ctx) {
+        // Preserve original dimensions up to 3200px (avoiding unnecessary downscaling
+        // while keeping extreme high-MP camera photos within canvas memory bounds).
+        const fullImageData = renderFrameToCanvas(
+          canvas,
+          ctx,
+          loaded.source,
+          loaded.width,
+          loaded.height,
+          { crop: 'full', angleDeg: 0, maxDim: 3200 }
+        )
+
+        const fastPass = {
+          ...PHOTO_READER_PASSES[0],
+          tryRotate: false,
+          minLineCount: 1,
+        }
+        const binaryPass = {
+          ...PHOTO_READER_PASSES[3],
+          tryRotate: false,
+          tryInvert: false,
+          tryDownscale: false,
+          minLineCount: 1,
+        }
+
+        const decodeImageFn = async (imgData, preset) => {
+          const passList =
+            preset === 'binary'
+              ? [binaryPass]
+              : preset === 'multi'
+                ? PHOTO_READER_PASSES
+                : [fastPass]
+
+          for (const opts of passList) {
+            try {
+              const results = await readBarcodes(imgData, opts)
+              const best = pickBestReadResult(results)
+              if (best) return { ...best, engine: 'wasm' }
+            } catch {
+              // Continue
+            }
+          }
+
+          // Also let native hardware detector inspect preprocessed/ROI frames if available
+          if (nativeDetector && scratchCanvas && scratchCtx) {
+            try {
+              if (putImageDataOnCanvas(scratchCanvas, scratchCtx, imgData)) {
+                const nativeResults = await nativeDetector.detect(scratchCanvas)
+                const bestNative = pickBestReadResult(nativeResults)
+                if (bestNative) return { ...bestNative, engine: 'native' }
+              }
+            } catch {
+              // Ignore native fallback errors
+            }
+          }
+
+          return null
+        }
+
+        const progressiveHit = await decodeImageDataProgressive(fullImageData, decodeImageFn, {
+          enhanced,
+          skipOriginal: true,
+        })
+        if (progressiveHit) {
+          return { ...progressiveHit, source: 'photo' }
+        }
+
+        // Pass 3: Diagonal rotation fallback for slanted/tilted labels (normal + inverted)
         for (const angleDeg of PHOTO_ROTATION_FALLBACK_ANGLES) {
-          const imageData = renderFrameToCanvas(
+          const rotated = renderFrameToCanvas(
             canvas,
             ctx,
-            bitmap,
-            bitmap.width,
-            bitmap.height,
-            { crop: 'full', angleDeg, maxDim: 1200 }
+            loaded.source,
+            loaded.width,
+            loaded.height,
+            { crop: 'full', angleDeg, maxDim: 1300 }
           )
-          const results = await readBarcodes(imageData, PHOTO_READER_PASSES[0])
-          const best = pickBestReadResult(results)
-          if (best) {
-            bitmap.close?.()
-            return { ...best, source: 'photo', engine: 'wasm' }
+
+          const directHit = await decodeImageFn(rotated, 'fast')
+          if (directHit) {
+            return { ...directHit, source: 'photo', pass: `diagonal-${angleDeg}` }
+          }
+
+          const invRotated = enhanceContrastImageData(rotated, { invert: true })
+          const invHit = await decodeImageFn(invRotated, 'fast')
+          if (invHit) {
+            return { ...invHit, source: 'photo', pass: `diagonal-invert-${angleDeg}` }
+          }
+
+          if (enhanced) {
+            const adaptInv = adaptiveThresholdImageData(rotated, { invert: true })
+            const adaptInvHit = await decodeImageFn(adaptInv, 'binary')
+            if (adaptInvHit) {
+              return { ...adaptInvHit, source: 'photo', pass: `diagonal-adaptive-invert-${angleDeg}` }
+            }
+
+            const adaptNorm = adaptiveThresholdImageData(rotated, { invert: false })
+            const adaptHit = await decodeImageFn(adaptNorm, 'binary')
+            if (adaptHit) {
+              return { ...adaptHit, source: 'photo', pass: `diagonal-adaptive-${angleDeg}` }
+            }
           }
         }
       }
-    } catch {
-      // Ignore rotated fallback error
     }
+
+    return null
+  } finally {
+    loaded?.cleanup?.()
+  }
+}
+
+/**
+ * Prepares one or more ImageData variants for a live-camera strategy without
+ * running expensive pixel transformations during fast normal scans.
+ */
+function prepareLiveStrategyFrames(canvas, ctx, videoEl, strategy) {
+  const srcW = videoEl.videoWidth
+  const srcH = videoEl.videoHeight
+
+  if (strategy.preprocess === 'roi-auto') {
+    const base = renderFrameToCanvas(canvas, ctx, videoEl, srcW, srcH, {
+      crop: 'full',
+      angleDeg: 0,
+      maxDim: strategy.maxDim || 1280,
+    })
+    const regions = detectBarcodeRegions(base, { maxRegions: 1 })
+    if (regions.length === 0) return []
+
+    const region = regions[0]
+    const cropped = cropImageData(base, region)
+    const cropMax = Math.max(cropped.width, cropped.height)
+    let prepared =
+      cropMax < 640
+        ? scaleImageData(cropped, Math.min(2, 840 / Math.max(1, cropMax)), {
+            maxDim: 1120,
+            sharpenStrength: 0.45,
+          })
+        : sharpenImageData(cropped, 0.4)
+
+    if (region.orientation === 'vertical') {
+      prepared = rotateRightAngleImageData(prepared, 90)
+    }
+
+    // Try both standard polarity and contrast-inverted polarity on the targeted ROI
+    return [prepared, enhanceContrastImageData(prepared, { invert: true })]
   }
 
-  bitmap?.close?.()
-  return null
+  const base = renderFrameToCanvas(canvas, ctx, videoEl, srcW, srcH, strategy)
+
+  switch (strategy.preprocess) {
+    case 'invert':
+      return [invertImageData(base)]
+    case 'contrast':
+      return [enhanceContrastImageData(base, { invert: false })]
+    case 'contrast-invert':
+      return [enhanceContrastImageData(base, { invert: true })]
+    case 'adaptive':
+      return [adaptiveThresholdImageData(base, { invert: false })]
+    case 'adaptive-invert':
+      return [adaptiveThresholdImageData(base, { invert: true })]
+    default:
+      return [base]
+  }
 }
 
 /**
  * Decoupled universal dual-engine camera scanner adapter.
- * Combines Android Chrome native ML Kit BarcodeDetector (0°-360° hardware) with
- * offline ZXing-C++ WASM cycling across sharp crop, full frame, grainy contrast,
- * and ±30° diagonal passes. Enforces tiered/cross-engine consensus to prevent
- * random phantom numbers.
+ * Combines native BarcodeDetector (0°-360° hardware when available) with
+ * offline ZXing-C++ WASM using progressive fallback:
+ * - Normal scans run only lightweight zero-transform passes (`CAMERA_FAST_STRATEGIES`).
+ * - Only after consecutive misses does the loop interleave fallback strategies
+ *   (`CAMERA_FALLBACK_STRATEGIES`: explicit inversion, 90°/270° rotation,
+ *   contrast enhancement, adaptive thresholding, targeted ROI crop, and ±30°).
+ * - Preserves tiered/cross-engine consensus, torch, zoom, and focus controls.
  */
 export function createCameraScannerAdapter({
   elementId,
@@ -213,7 +436,12 @@ export function createCameraScannerAdapter({
   let running = false
   let loopTimer = null
   let decodingFrame = false
-  let strategyIndex = 0
+  let fastStrategyIndex = 0
+  let fallbackStrategyIndex = 0
+  let consecutiveMisses = 0
+  let useFallbackNext = false
+  let stickyStrategy = null
+  let stickyRemainingFrames = 0
   let consecutiveDecodeErrors = 0
 
   let torchOn = false
@@ -311,16 +539,45 @@ export function createCameraScannerAdapter({
   }
 
   function handleEngineCandidate(best, engine) {
-    if (!best || !running) return false
+    if (!best || !running) return 'ignored'
     const verdict = consensus.push(best.code, best.format, Date.now(), 'camera', engine)
     if (verdict.status === 'accepted') {
       onScan?.(verdict.payload)
-      return true
+      return 'accepted'
     }
     if (verdict.status === 'verifying') {
       onCandidate?.({ ...verdict.payload, progress: verdict.progress })
+      return 'verifying'
     }
-    return false
+    return verdict.status
+  }
+
+  function selectNextWasmStrategy() {
+    // If a fallback strategy just produced a verifying 1D candidate, immediately
+    // repeat that winning strategy for the next 2 frames so multi-frame consensus
+    // completes smoothly without waiting for a full fallback sweep.
+    if (stickyStrategy && stickyRemainingFrames > 0) {
+      stickyRemainingFrames -= 1
+      return stickyStrategy
+    }
+    stickyStrategy = null
+
+    // Fast path: keep normal scans lightweight with zero heavy pixel transforms.
+    if (consecutiveMisses < 3 || !useFallbackNext) {
+      const strategy = CAMERA_FAST_STRATEGIES[fastStrategyIndex % CAMERA_FAST_STRATEGIES.length]
+      fastStrategyIndex += 1
+      if (consecutiveMisses >= 3) {
+        useFallbackNext = true
+      }
+      return strategy
+    }
+
+    // Progressive fallback: interleave one specialized fallback strategy between fast frames.
+    const fallback =
+      CAMERA_FALLBACK_STRATEGIES[fallbackStrategyIndex % CAMERA_FALLBACK_STRATEGIES.length]
+    fallbackStrategyIndex += 1
+    useFallbackNext = false
+    return fallback
   }
 
   function scheduleNextFrame(delayMs = 55) {
@@ -337,8 +594,10 @@ export function createCameraScannerAdapter({
     }
 
     decodingFrame = true
+    let ranHeavyFallback = false
     try {
       let accepted = false
+      let anyHit = false
 
       // 1) Native ML Kit BarcodeDetector (fast hardware 360° scan directly on video)
       if (nativeDetector) {
@@ -347,7 +606,9 @@ export function createCameraScannerAdapter({
           if (!running) return
           const bestNative = pickBestReadResult(nativeResults)
           if (bestNative) {
-            accepted = handleEngineCandidate(bestNative, 'native')
+            anyHit = true
+            const status = handleEngineCandidate(bestNative, 'native')
+            accepted = status === 'accepted'
           }
           consecutiveDecodeErrors = 0
         } catch {
@@ -355,25 +616,36 @@ export function createCameraScannerAdapter({
         }
       }
 
-      // 2) Offline ZXing-C++ WASM cycling across sharp crop, full frame, grainy contrast, and ±30° diagonal
+      // 2) Offline ZXing-C++ WASM with progressive fallback escalation
       if (!accepted && wasmReady && running) {
-        const strategy = CAMERA_WASM_STRATEGIES[strategyIndex % CAMERA_WASM_STRATEGIES.length]
-        strategyIndex += 1
+        const strategy = selectNextWasmStrategy()
+        ranHeavyFallback = strategy.tier === 'fallback'
 
         try {
-          const imageData = renderFrameToCanvas(
-            canvas,
-            ctx,
-            videoEl,
-            videoEl.videoWidth,
-            videoEl.videoHeight,
-            strategy
-          )
-          const wasmResults = await readBarcodes(imageData, strategy.readerOptions)
-          if (!running) return
-          const bestWasm = pickBestReadResult(wasmResults)
+          const frames = prepareLiveStrategyFrames(canvas, ctx, videoEl, strategy)
+          let bestWasm = null
+
+          for (const frameData of frames) {
+            if (!running) return
+            const wasmResults = await readBarcodes(frameData, strategy.readerOptions)
+            if (!running) return
+            const hit = pickBestReadResult(wasmResults)
+            if (hit) {
+              bestWasm = hit
+              break
+            }
+          }
+
           if (bestWasm) {
-            handleEngineCandidate(bestWasm, 'wasm')
+            anyHit = true
+            const status = handleEngineCandidate(bestWasm, 'wasm')
+            if (status === 'verifying' && strategy.tier === 'fallback') {
+              stickyStrategy = strategy
+              stickyRemainingFrames = 2
+            } else if (status === 'accepted') {
+              stickyStrategy = null
+              stickyRemainingFrames = 0
+            }
           }
           consecutiveDecodeErrors = 0
         } catch (err) {
@@ -388,10 +660,17 @@ export function createCameraScannerAdapter({
           }
         }
       }
+
+      if (anyHit) {
+        consecutiveMisses = 0
+        useFallbackNext = false
+      } else {
+        consecutiveMisses += 1
+      }
     } finally {
       decodingFrame = false
       if (running) {
-        scheduleNextFrame(55)
+        scheduleNextFrame(ranHeavyFallback ? 75 : 55)
       }
     }
   }
@@ -399,7 +678,12 @@ export function createCameraScannerAdapter({
   async function start(cameraId) {
     await stop()
     consensus.reset()
-    strategyIndex = 0
+    fastStrategyIndex = 0
+    fallbackStrategyIndex = 0
+    consecutiveMisses = 0
+    useFallbackNext = false
+    stickyStrategy = null
+    stickyRemainingFrames = 0
     consecutiveDecodeErrors = 0
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -522,6 +806,10 @@ export function createCameraScannerAdapter({
     decodingFrame = false
     clearTimeout(loopTimer)
     loopTimer = null
+    consecutiveMisses = 0
+    useFallbackNext = false
+    stickyStrategy = null
+    stickyRemainingFrames = 0
     consensus.reset()
 
     if (videoTrack && torchOn) {

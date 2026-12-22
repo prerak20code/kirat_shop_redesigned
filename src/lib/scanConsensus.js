@@ -145,14 +145,15 @@ export const NATIVE_DETECTOR_FORMATS = [
   'itf',
 ]
 
-// Live camera cycling strategies for ZXing-C++ WASM:
-// Balances speed (~20-45ms/frame) with omnidirectional & hard-label coverage.
-export const CAMERA_WASM_STRATEGIES = [
+// Fast live-camera strategies tried first on every scan (zero heavy pixel transforms).
+export const CAMERA_FAST_STRATEGIES = [
   {
     name: 'center-sharp',
+    tier: 'fast',
     crop: 'center',
     angleDeg: 0,
     maxDim: 1120,
+    preprocess: 'none',
     readerOptions: {
       formats: [],
       tryHarder: true,
@@ -169,9 +170,11 @@ export const CAMERA_WASM_STRATEGIES = [
   },
   {
     name: 'full-frame',
+    tier: 'fast',
     crop: 'full',
     angleDeg: 0,
     maxDim: 1024,
+    preprocess: 'none',
     readerOptions: {
       formats: [],
       tryHarder: true,
@@ -188,9 +191,11 @@ export const CAMERA_WASM_STRATEGIES = [
   },
   {
     name: 'grainy-contrast',
+    tier: 'fast',
     crop: 'full',
     angleDeg: 0,
     maxDim: 960,
+    preprocess: 'none',
     readerOptions: {
       formats: [],
       tryHarder: true,
@@ -206,11 +211,206 @@ export const CAMERA_WASM_STRATEGIES = [
       textMode: 'HRI',
     },
   },
+]
+
+// Progressive fallback strategies activated only when normal detection misses,
+// covering inverted dark packaging, 90°/270° rotated labels, contrast-enhanced /
+// adaptive-threshold glare recovery, targeted ROI crops, and ±30° diagonals.
+export const CAMERA_FALLBACK_STRATEGIES = [
+  {
+    name: 'inverted-center',
+    tier: 'fallback',
+    crop: 'center',
+    angleDeg: 0,
+    maxDim: 1120,
+    preprocess: 'invert',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: false,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'rotate-90',
+    tier: 'fallback',
+    crop: 'full',
+    angleDeg: 90,
+    maxDim: 1120,
+    preprocess: 'none',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: false,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'rotate-270',
+    tier: 'fallback',
+    crop: 'full',
+    angleDeg: 270,
+    maxDim: 1120,
+    preprocess: 'none',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: false,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: false,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'inverted-rotate-90',
+    tier: 'fallback',
+    crop: 'full',
+    angleDeg: 90,
+    maxDim: 1120,
+    preprocess: 'contrast-invert',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: false,
+      tryInvert: false,
+      tryDownscale: true,
+      tryDenoise: true,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'inverted-rotate-270',
+    tier: 'fallback',
+    crop: 'full',
+    angleDeg: 270,
+    maxDim: 1120,
+    preprocess: 'contrast-invert',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: false,
+      tryInvert: false,
+      tryDownscale: true,
+      tryDenoise: true,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'enhanced-contrast',
+    tier: 'fallback',
+    crop: 'center',
+    angleDeg: 0,
+    maxDim: 1120,
+    preprocess: 'contrast',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: true,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'adaptive-glare',
+    tier: 'fallback',
+    crop: 'center',
+    angleDeg: 0,
+    maxDim: 1024,
+    preprocess: 'adaptive',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: false,
+      tryDownscale: false,
+      tryDenoise: false,
+      binarizer: 'FixedThreshold',
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'adaptive-inverted-90',
+    tier: 'fallback',
+    crop: 'full',
+    angleDeg: 90,
+    maxDim: 1024,
+    preprocess: 'adaptive-invert',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: false,
+      tryInvert: false,
+      tryDownscale: false,
+      tryDenoise: false,
+      binarizer: 'FixedThreshold',
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
+  {
+    name: 'roi-targeted',
+    tier: 'fallback',
+    crop: 'roi',
+    angleDeg: 0,
+    maxDim: 1280,
+    preprocess: 'roi-auto',
+    readerOptions: {
+      formats: [],
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      tryDenoise: true,
+      downscaleFactor: 2,
+      downscaleThreshold: 500,
+      minLineCount: 1,
+      maxNumberOfSymbols: 3,
+      textMode: 'HRI',
+    },
+  },
   {
     name: 'diagonal-plus-30',
+    tier: 'fallback',
     crop: 'center',
     angleDeg: 30,
     maxDim: 900,
+    preprocess: 'none',
     readerOptions: {
       formats: [],
       tryHarder: true,
@@ -227,9 +427,11 @@ export const CAMERA_WASM_STRATEGIES = [
   },
   {
     name: 'diagonal-minus-30',
+    tier: 'fallback',
     crop: 'center',
     angleDeg: -30,
     maxDim: 900,
+    preprocess: 'none',
     readerOptions: {
       formats: [],
       tryHarder: true,
@@ -244,6 +446,12 @@ export const CAMERA_WASM_STRATEGIES = [
       textMode: 'HRI',
     },
   },
+]
+
+// Complete ordered strategy list (fast first, then progressive fallbacks).
+export const CAMERA_WASM_STRATEGIES = [
+  ...CAMERA_FAST_STRATEGIES,
+  ...CAMERA_FALLBACK_STRATEGIES,
 ]
 
 // Multi-pass presets for still photos (high-res 4K shots, speckled thermal labels,
@@ -303,6 +511,9 @@ export const PHOTO_READER_PASSES = [
   },
 ]
 
+// Explicit right-angle rotations tried before diagonal fallbacks on hard photos.
+export const PHOTO_RIGHT_ANGLE_ROTATIONS = [90, 270, 180]
+
 // Diagonal fallback angles tried on still photos if 0°/90°/180°/270° yields no match.
 export const PHOTO_ROTATION_FALLBACK_ANGLES = [30, -30, 15, -15, 45, -45]
 
@@ -333,6 +544,21 @@ export function stripCodabarGuards(rawCode) {
 }
 
 /**
+ * Validates standard GS1 modulo-10 check digits for EAN-13, EAN-8, and UPC-A.
+ */
+export function isValidGs1CheckDigit(digits) {
+  if (!/^\d+$/.test(digits) || digits.length < 8) return false
+  let sum = 0
+  const bodyLen = digits.length - 1
+  for (let i = 0; i < bodyLen; i++) {
+    const d = digits.charCodeAt(bodyLen - 1 - i) - 48
+    sum += d * (i % 2 === 0 ? 3 : 1)
+  }
+  const expected = (10 - (sum % 10)) % 10
+  return expected === digits.charCodeAt(bodyLen) - 48
+}
+
+/**
  * Validates decoded payloads against format-specific anti-noise rules to prevent
  * random phantom numbers from printed text lines, corrugated cardboard edges,
  * or partial 1D bar fragments.
@@ -346,7 +572,7 @@ export function isPlausibleBarcodePayload(code, canonicalFormat) {
     return /^\d{6,}$/.test(code) && code.length % 2 === 0
   }
   if (canonicalFormat === 'ITF14') {
-    return /^\d{14}$/.test(code)
+    return /^\d{14}$/.test(code) && isValidGs1CheckDigit(code)
   }
 
   // Codabar on auto parts/shipping labels is at least 4 payload characters.
@@ -363,11 +589,20 @@ export function isPlausibleBarcodePayload(code, canonicalFormat) {
     return code.length >= 3
   }
 
-  // Retail fixed-length numeric codes
-  if (canonicalFormat === 'EAN13') return /^\d{13}$/.test(code)
-  if (canonicalFormat === 'EAN8') return /^\d{8}$/.test(code)
-  if (canonicalFormat === 'UPCA') return /^\d{12}$/.test(code)
-  if (canonicalFormat === 'UPCE') return /^\d{6,8}$|^\d{12,13}$/.test(code)
+  // Retail fixed-length numeric codes with strict GS1 check-digit validation
+  if (canonicalFormat === 'EAN13') {
+    return /^\d{13}$/.test(code) && isValidGs1CheckDigit(code)
+  }
+  if (canonicalFormat === 'EAN8') {
+    return /^\d{8}$/.test(code) && isValidGs1CheckDigit(code)
+  }
+  if (canonicalFormat === 'UPCA') {
+    return /^\d{12}$/.test(code) && isValidGs1CheckDigit(code)
+  }
+  if (canonicalFormat === 'UPCE') {
+    if (/^\d{12,13}$/.test(code)) return isValidGs1CheckDigit(code)
+    return /^\d{6,8}$/.test(code)
+  }
 
   // Checksummed 1D (Code 128, Code 93, DataBar, etc.): require >= 2 chars
   if (!TWO_D_FORMATS.has(canonicalFormat)) {

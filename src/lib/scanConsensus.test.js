@@ -6,6 +6,8 @@ import QRCode from 'qrcode'
 import { readBarcodes } from 'zxing-wasm/reader'
 import { writeBarcode } from 'zxing-wasm/writer'
 import {
+  CAMERA_FALLBACK_STRATEGIES,
+  CAMERA_FAST_STRATEGIES,
   CAMERA_WASM_STRATEGIES,
   PHOTO_READER_PASSES,
   PHOTO_ROTATION_FALLBACK_ANGLES,
@@ -13,10 +15,22 @@ import {
   createScanConsensus,
   formatBarcodeLabel,
   isPlausibleBarcodePayload,
+  isValidGs1CheckDigit,
   normalizeDecodedBarcode,
   pickBestReadResult,
   stripCodabarGuards,
 } from './scanConsensus.js'
+import {
+  adaptiveThresholdImageData,
+  cropImageData,
+  decodeImageDataProgressive,
+  detectBarcodeRegions,
+  enhanceContrastImageData,
+  invertImageData,
+  rotateRightAngleImageData,
+  scaleImageData,
+  sharpenImageData,
+} from './barcodeImagePreprocess.js'
 import { findVariantByCode } from './calculations.js'
 
 /**
@@ -449,3 +463,340 @@ test('universal multi-pass decoder reads Code 39, Code 93, Codabar, and QR codes
   assert.equal(qr.code, 'PL-1042')
   assert.equal(qr.formatLabel, 'QR Code')
 })
+
+/**
+ * Helper: renders a 1D ZXing BarcodeSymbol into a custom-colored RGBA image
+ * with configurable bar color, background color, quiet-zone padding, module scale,
+ * and optional glossy glare gradient / specular reflection streak.
+ */
+function renderStyled1DToRGBA(
+  symbol,
+  {
+    scaleX = 3,
+    barHeight = 110,
+    padX = 40,
+    padY = 36,
+    barRGB = [10, 10, 10],
+    bgRGB = [250, 250, 250],
+    glossyGlare = false,
+  } = {}
+) {
+  const upW = symbol.width * scaleX
+  const width = upW + padX * 2
+  const height = barHeight + padY * 2
+  const data = new Uint8ClampedArray(width * height * 4)
+
+  for (let y = 0; y < height; y++) {
+    const insideY = y >= padY && y < padY + barHeight
+    for (let x = 0; x < width; x++) {
+      let isBar = false
+      if (insideY && x >= padX && x < padX + upW) {
+        const sx = Math.floor((x - padX) / scaleX)
+        isBar = symbol.data[sx] < 128
+      }
+
+      let [r, g, b] = isBar ? barRGB : bgRGB
+
+      if (glossyGlare) {
+        // Uneven lighting gradient left-to-right + strong diagonal glossy specular reflection
+        const nx = x / width
+        const ny = y / height
+        const unevenLight = (nx - 0.5) * 75
+        const diagDist = Math.abs(nx * 0.85 + ny * 0.55 - 0.72)
+        const glare = Math.max(0, 1 - diagDist / 0.24)
+        const specular = glare * glare * 125
+        r = Math.max(0, Math.min(255, Math.round(r + unevenLight + specular)))
+        g = Math.max(0, Math.min(255, Math.round(g + unevenLight + specular)))
+        b = Math.max(0, Math.min(255, Math.round(b + unevenLight + specular)))
+      }
+
+      const idx = (y * width + x) * 4
+      data[idx] = r
+      data[idx + 1] = g
+      data[idx + 2] = b
+      data[idx + 3] = 255
+    }
+  }
+
+  return { data, width, height }
+}
+
+/**
+ * Helper: embeds a small barcode ImageData off-center inside a large photograph
+ * with non-uniform background shading and packaging graphics.
+ */
+function embedInLargePhoto(smallImg, { photoW = 1800, photoH = 1200, offsetX = 1260, offsetY = 720, bgRGB = [18, 40, 96] } = {}) {
+  const data = new Uint8ClampedArray(photoW * photoH * 4)
+
+  for (let y = 0; y < photoH; y++) {
+    for (let x = 0; x < photoW; x++) {
+      // Smooth packaging vignette + subtle border frame (non-barcode background)
+      const grad = Math.round(((x / photoW) * 28 + (y / photoH) * 20))
+      const isBorder = x < 36 || x > photoW - 36 || y < 36 || y > photoH - 36
+      const idx = (y * photoW + x) * 4
+      data[idx] = Math.min(255, bgRGB[0] + grad + (isBorder ? 25 : 0))
+      data[idx + 1] = Math.min(255, bgRGB[1] + grad + (isBorder ? 25 : 0))
+      data[idx + 2] = Math.min(255, bgRGB[2] + grad + (isBorder ? 25 : 0))
+      data[idx + 3] = 255
+    }
+  }
+
+  for (let y = 0; y < smallImg.height; y++) {
+    const dy = offsetY + y
+    if (dy < 0 || dy >= photoH) continue
+    for (let x = 0; x < smallImg.width; x++) {
+      const dx = offsetX + x
+      if (dx < 0 || dx >= photoW) continue
+      const srcIdx = (y * smallImg.width + x) * 4
+      const dstIdx = (dy * photoW + dx) * 4
+      data[dstIdx] = smallImg.data[srcIdx]
+      data[dstIdx + 1] = smallImg.data[srcIdx + 1]
+      data[dstIdx + 2] = smallImg.data[srcIdx + 2]
+      data[dstIdx + 3] = 255
+    }
+  }
+
+  return { data, width: photoW, height: photoH }
+}
+
+async function decodeNodeProgressive(imageData, { enhanced = false } = {}) {
+  const fastPass = { ...PHOTO_READER_PASSES[0], tryRotate: false, minLineCount: 1 }
+  const binaryPass = {
+    ...PHOTO_READER_PASSES[3],
+    tryRotate: false,
+    tryInvert: false,
+    tryDownscale: false,
+    minLineCount: 1,
+  }
+
+  return decodeImageDataProgressive(
+    imageData,
+    async (img, preset) => {
+      const passes =
+        preset === 'binary'
+          ? [binaryPass]
+          : preset === 'multi'
+            ? PHOTO_READER_PASSES
+            : [fastPass]
+
+      for (const opts of passes) {
+        const results = await readBarcodes(img, opts)
+        const best = pickBestReadResult(results)
+        if (best) return best
+      }
+      return null
+    },
+    { enhanced }
+  )
+}
+
+async function decodeWithProgressiveLiveFallback(imageData) {
+  for (const strategy of CAMERA_WASM_STRATEGIES) {
+    let frames = []
+    if (strategy.preprocess === 'roi-auto') {
+      const regions = detectBarcodeRegions(imageData, { maxRegions: 1 })
+      if (regions.length > 0) {
+        const region = regions[0]
+        const cropped = cropImageData(imageData, region)
+        const cropMax = Math.max(cropped.width, cropped.height)
+        let prepared =
+          cropMax < 640
+            ? scaleImageData(cropped, Math.min(2, 840 / Math.max(1, cropMax)), {
+                maxDim: 1120,
+                sharpenStrength: 0.45,
+              })
+            : sharpenImageData(cropped, 0.4)
+        if (region.orientation === 'vertical') {
+          prepared = rotateRightAngleImageData(prepared, 90)
+        }
+        frames = [prepared, enhanceContrastImageData(prepared, { invert: true })]
+      }
+    } else {
+      const base =
+        strategy.angleDeg === 90 || strategy.angleDeg === 180 || strategy.angleDeg === 270
+          ? rotateRightAngleImageData(imageData, strategy.angleDeg)
+          : strategy.angleDeg
+            ? rotateRGBAImageData(imageData, strategy.angleDeg)
+            : imageData
+
+      if (strategy.preprocess === 'invert') frames = [invertImageData(base)]
+      else if (strategy.preprocess === 'contrast') frames = [enhanceContrastImageData(base, { invert: false })]
+      else if (strategy.preprocess === 'contrast-invert') frames = [enhanceContrastImageData(base, { invert: true })]
+      else if (strategy.preprocess === 'adaptive') frames = [adaptiveThresholdImageData(base, { invert: false })]
+      else if (strategy.preprocess === 'adaptive-invert') frames = [adaptiveThresholdImageData(base, { invert: true })]
+      else frames = [base]
+    }
+
+    for (const frame of frames) {
+      const results = await readBarcodes(frame, strategy.readerOptions)
+      const best = pickBestReadResult(results)
+      if (best) return { ...best, strategy: strategy.name }
+    }
+  }
+  return null
+}
+
+test('GS1 check-digit validation preserves EAN-13, EAN-8, UPC-A accuracy and rejects invalid check digits', () => {
+  // Valid GS1 codes
+  assert.equal(isValidGs1CheckDigit('8901234567890'), true)
+  assert.equal(isValidGs1CheckDigit('4006381333931'), true)
+  assert.equal(isValidGs1CheckDigit('96385074'), true)
+  assert.equal(isValidGs1CheckDigit('036000291452'), true)
+
+  // Invalid check digits rejected
+  assert.equal(isValidGs1CheckDigit('8901234567891'), false)
+  assert.equal(isValidGs1CheckDigit('4006381333932'), false)
+  assert.equal(isValidGs1CheckDigit('96385075'), false)
+  assert.equal(isValidGs1CheckDigit('036000291453'), false)
+
+  assert.equal(isPlausibleBarcodePayload('8901234567891', 'EAN13'), false)
+  assert.equal(isPlausibleBarcodePayload('96385075', 'EAN8'), false)
+  assert.equal(isPlausibleBarcodePayload('036000291453', 'UPCA'), false)
+  assert.equal(normalizeDecodedBarcode('4006381333939', 'ean_13'), null)
+  assert.equal(normalizeDecodedBarcode('4006381333931', 'ean_13')?.code, '4006381333931')
+})
+
+test('live camera strategies keep fast normal passes transform-free and progressively escalate fallbacks', () => {
+  assert.ok(CAMERA_FAST_STRATEGIES.length >= 2)
+  for (const s of CAMERA_FAST_STRATEGIES) {
+    assert.equal(s.tier, 'fast')
+    assert.equal(s.preprocess, 'none')
+    assert.equal(s.angleDeg, 0)
+  }
+
+  const fallbackPreprocesses = new Set(CAMERA_FALLBACK_STRATEGIES.map((s) => s.preprocess))
+  const fallbackAngles = new Set(CAMERA_FALLBACK_STRATEGIES.map((s) => s.angleDeg))
+  assert.ok(fallbackPreprocesses.has('invert'))
+  assert.ok(fallbackPreprocesses.has('contrast'))
+  assert.ok(fallbackPreprocesses.has('contrast-invert'))
+  assert.ok(fallbackPreprocesses.has('adaptive'))
+  assert.ok(fallbackPreprocesses.has('adaptive-invert'))
+  assert.ok(fallbackPreprocesses.has('roi-auto'))
+  assert.ok(fallbackAngles.has(90))
+  assert.ok(fallbackAngles.has(270))
+})
+
+test('progressive scanner decodes all 7 difficult automotive barcode scenarios accurately', async () => {
+  const eanCode = '4006381333931'
+  const generated = await writeBarcode(eanCode, {
+    format: 'EAN13',
+    scale: 1,
+    addQuietZones: true,
+  })
+  assert.equal(generated.error, '')
+  assert.ok(generated.symbol)
+
+  // 1. Normal black bars on white background (decodes immediately on original pass)
+  const normalImg = renderStyled1DToRGBA(generated.symbol, {
+    scaleX: 3,
+    barRGB: [12, 12, 12],
+    bgRGB: [250, 250, 250],
+  })
+  const res1 = await decodeNodeProgressive(normalImg)
+  assert.ok(res1, 'Scenario 1: normal black-on-white EAN-13 should decode')
+  assert.equal(res1.code, eanCode)
+  assert.equal(res1.pass, 'original', 'Normal barcode should decode on stage 1 without extra transforms')
+
+  // 2. White/light bars on dark blue background
+  const whiteOnBlueImg = renderStyled1DToRGBA(generated.symbol, {
+    scaleX: 3,
+    barRGB: [232, 240, 250],
+    bgRGB: [12, 34, 94],
+  })
+  const res2 = await decodeNodeProgressive(whiteOnBlueImg)
+  assert.ok(res2, 'Scenario 2: white bars on dark blue background should decode')
+  assert.equal(res2.code, eanCode)
+  const live2 = await decodeWithProgressiveLiveFallback(whiteOnBlueImg)
+  assert.equal(live2?.code, eanCode, 'Live fallback should decode white-on-dark-blue EAN-13')
+
+  // 3. 90° rotated EAN-13 (standard AND white-on-dark-blue)
+  const rot90Normal = rotateRightAngleImageData(normalImg, 90)
+  const res3a = await decodeNodeProgressive(rot90Normal)
+  assert.equal(res3a?.code, eanCode, 'Scenario 3a: 90° rotated normal EAN-13 should decode')
+
+  const rot90Blue = rotateRightAngleImageData(whiteOnBlueImg, 90)
+  const res3b = await decodeNodeProgressive(rot90Blue)
+  assert.equal(res3b?.code, eanCode, 'Scenario 3b: 90° rotated white-on-dark-blue EAN-13 should decode')
+  const live3b = await decodeWithProgressiveLiveFallback(rot90Blue)
+  assert.equal(live3b?.code, eanCode, 'Live fallback should decode 90° white-on-dark-blue EAN-13')
+
+  // 4. 270° rotated EAN-13 (standard AND white-on-dark-blue)
+  const rot270Normal = rotateRightAngleImageData(normalImg, 270)
+  const res4a = await decodeNodeProgressive(rot270Normal)
+  assert.equal(res4a?.code, eanCode, 'Scenario 4a: 270° rotated normal EAN-13 should decode')
+
+  const rot270Blue = rotateRightAngleImageData(whiteOnBlueImg, 270)
+  const res4b = await decodeNodeProgressive(rot270Blue)
+  assert.equal(res4b?.code, eanCode, 'Scenario 4b: 270° rotated white-on-dark-blue EAN-13 should decode')
+  const live4b = await decodeWithProgressiveLiveFallback(rot270Blue)
+  assert.equal(live4b?.code, eanCode, 'Live fallback should decode 270° white-on-dark-blue EAN-13')
+
+  // 5. Low-contrast barcode (faint muted bars on gray label)
+  const lowContrastImg = renderStyled1DToRGBA(generated.symbol, {
+    scaleX: 3,
+    barRGB: [112, 116, 122],
+    bgRGB: [144, 148, 154],
+  })
+  const res5 = await decodeNodeProgressive(lowContrastImg)
+  assert.ok(res5, 'Scenario 5: low-contrast EAN-13 should decode')
+  assert.equal(res5.code, eanCode)
+  const live5 = await decodeWithProgressiveLiveFallback(lowContrastImg)
+  assert.equal(live5?.code, eanCode, 'Live fallback should decode low-contrast EAN-13')
+
+  // 6. Glossy packaging with strong specular reflections & uneven lighting
+  //    (both white-on-dark-blue 90° rotated AND black-on-white)
+  const glossyBlue = rotateRightAngleImageData(
+    renderStyled1DToRGBA(generated.symbol, {
+      scaleX: 3,
+      barRGB: [220, 232, 248],
+      bgRGB: [14, 38, 102],
+      glossyGlare: true,
+    }),
+    90
+  )
+  const res6a = await decodeNodeProgressive(glossyBlue)
+  assert.ok(res6a, 'Scenario 6a: glossy dark-blue 90° inverted EAN-13 with glare should decode')
+  assert.equal(res6a.code, eanCode)
+  const live6a = await decodeWithProgressiveLiveFallback(glossyBlue)
+  assert.equal(live6a?.code, eanCode, 'Live fallback should decode glossy dark-blue 90° EAN-13')
+
+  const glossyNormal = renderStyled1DToRGBA(generated.symbol, {
+    scaleX: 3,
+    barRGB: [30, 32, 36],
+    bgRGB: [195, 200, 205],
+    glossyGlare: true,
+  })
+  const res6b = await decodeNodeProgressive(glossyNormal)
+  assert.ok(res6b, 'Scenario 6b: glossy black-on-white EAN-13 with reflections should decode')
+  assert.equal(res6b.code, eanCode)
+
+  // 7. Small barcode rotated 90° embedded off-center inside a large 1800x1200 dark-blue photo
+  const tinyBlueBarcode = rotateRightAngleImageData(
+    renderStyled1DToRGBA(generated.symbol, {
+      scaleX: 1,
+      barHeight: 56,
+      padX: 14,
+      padY: 14,
+      barRGB: [228, 238, 250],
+      bgRGB: [12, 34, 92],
+      glossyGlare: true,
+    }),
+    90
+  )
+  const largePhoto = embedInLargePhoto(tinyBlueBarcode, {
+    photoW: 1800,
+    photoH: 1200,
+    offsetX: 1320,
+    offsetY: 760,
+    bgRGB: [14, 36, 94],
+  })
+
+  // Confirm ROI detector finds the small off-center barcode and preserves quiet zones
+  const rois = detectBarcodeRegions(largePhoto, { maxRegions: 4 })
+  assert.ok(rois.length >= 1, 'Scenario 7: ROI detector should locate small barcode region in large photo')
+
+  const res7 = await decodeNodeProgressive(largePhoto, { enhanced: true })
+  assert.ok(res7, 'Scenario 7: small 90° white-on-dark-blue glossy barcode in large 1800x1200 photo should decode')
+  assert.equal(res7.code, eanCode)
+})
+

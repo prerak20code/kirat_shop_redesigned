@@ -2,8 +2,10 @@ import { useMemo, useState } from 'react'
 import { RegMark, ScanIcon } from '../components/Bits'
 import ScannerModal from '../components/ScannerModal'
 import QuickRegisterModal from '../components/QuickRegisterModal'
+import IdentifyProductModal from '../components/IdentifyProductModal'
+import PartNumberSearch from '../components/PartNumberSearch'
 import {
-  findVariantByCode,
+  matchVariantsByCode,
   lastPurchaseFor,
   variantLabel,
 } from '../lib/calculations'
@@ -20,6 +22,7 @@ export default function StockInPage({ data, actions }) {
   const [scanInput, setScanInput] = useState('')
   const [scannerOpen, setScannerOpen] = useState(false)
   const [quickRegCode, setQuickRegCode] = useState('')
+  const [identifyContext, setIdentifyContext] = useState(null)
   const [scanFeedback, setScanFeedback] = useState(null)
   const [formError, setFormError] = useState('')
 
@@ -54,7 +57,12 @@ export default function StockInPage({ data, actions }) {
     return { tone: 'muted', text: 'No purchase history yet for this part.' }
   }, [data, variantId, supplierId])
 
-  function applyVariantSelection(v, sourceCode, formatLabel) {
+  function applyVariantSelection(
+    v,
+    sourceCode,
+    formatLabel,
+    { fromSharedBarcode = false, fromPartSearch = false } = {}
+  ) {
     setVariantId(v.id)
     setFormError('')
     const lastForSupplier = supplierId
@@ -65,17 +73,37 @@ export default function StockInPage({ data, actions }) {
       setCost(String(lastAny.cost))
     }
     const tag = formatLabel ? ` (${formatLabel})` : ''
-    setScanFeedback({
-      tone: 'ok',
-      text: `Matched ${variantLabel(data, v)}${v.partNo ? ` (${v.partNo})` : ''} via code ${sourceCode || v.barcode || v.partNo}${tag}.`,
-    })
+    const partNoText = v.partNo ? ` (${v.partNo})` : ''
+    let text
+    if (fromSharedBarcode) {
+      text = `Identified ${variantLabel(data, v)}${partNoText} from shared barcode ${sourceCode}${tag}.`
+    } else if (fromPartSearch) {
+      text = `Selected ${variantLabel(data, v)}${partNoText} via part number search.`
+    } else {
+      text = `Matched ${variantLabel(data, v)}${partNoText} via code ${sourceCode || v.barcode || v.partNo}${tag}.`
+    }
+    setScanFeedback({ tone: 'ok', text })
   }
 
   function handleCodeDetected({ code, formatLabel }) {
-    const matched = findVariantByCode(data, code)
-    if (matched) {
-      applyVariantSelection(matched, code, formatLabel)
+    const match = matchVariantsByCode(data, code)
+    if (match.status === 'unique') {
+      applyVariantSelection(match.variant, match.normalizedCode, formatLabel)
       return 'ok'
+    }
+    if (match.status === 'ambiguous') {
+      const tag = formatLabel ? ` (${formatLabel})` : ''
+      setScannerOpen(false)
+      setIdentifyContext({
+        code: match.normalizedCode,
+        formatLabel,
+        matchedVariants: match.variants,
+      })
+      setScanFeedback({
+        tone: 'warn',
+        text: `Barcode "${match.normalizedCode}"${tag} matches ${match.variants.length} products — enter the part number to identify the right product.`,
+      })
+      return 'ambiguous'
     }
     const tag = formatLabel ? ` (${formatLabel})` : ''
     setScanFeedback({
@@ -196,26 +224,63 @@ export default function StockInPage({ data, actions }) {
                 ))}
               </select>
 
-              <label htmlFor="inVariant">Part (auto-filled when scanned)</label>
-              <select
-                id="inVariant"
-                value={variantId}
-                onChange={(e) => {
-                  setVariantId(e.target.value)
-                  setFormError('')
-                }}
-                required
-              >
-                <option value="">
-                  {data.variants.length ? 'Scan a box or choose a part' : 'Scan a box to register first part'}
-                </option>
-                {data.variants.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {variantLabel(data, v)}
-                    {v.partNo ? ` (${v.partNo})` : ''} — stock {v.stock}
-                  </option>
-                ))}
-              </select>
+              <div className="stockin-part-search-block">
+                <PartNumberSearch
+                  id="inPartSearch"
+                  label="Search part by part number"
+                  variants={data.variants}
+                  products={data.products}
+                  placeholder={
+                    data.variants.length
+                      ? 'Type part number (min 2 chars, e.g. 221)…'
+                      : 'No parts registered yet'
+                  }
+                  showStock
+                  onSelect={(v) =>
+                    applyVariantSelection(v, '', '', { fromPartSearch: true })
+                  }
+                />
+
+                <div className="stockin-select-fallback">
+                  <label htmlFor="inVariant">
+                    Selected part (or choose from catalogue)
+                  </label>
+                  <select
+                    id="inVariant"
+                    value={variantId}
+                    onChange={(e) => {
+                      const nextId = e.target.value
+                      if (!nextId) {
+                        setVariantId('')
+                        setFormError('')
+                        return
+                      }
+                      const chosen = data.variants.find((x) => x.id === nextId)
+                      if (chosen) {
+                        applyVariantSelection(chosen, '', '', {
+                          fromPartSearch: true,
+                        })
+                      } else {
+                        setVariantId(nextId)
+                        setFormError('')
+                      }
+                    }}
+                    required
+                  >
+                    <option value="">
+                      {data.variants.length
+                        ? 'Scan a box, search part number, or choose a part'
+                        : 'Scan a box to register first part'}
+                    </option>
+                    {data.variants.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {variantLabel(data, v)}
+                        {v.partNo ? ` (${v.partNo})` : ''} — stock {v.stock}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
 
               {selectedVariant && (
                 <div className="selected-part-card">
@@ -411,6 +476,28 @@ export default function StockInPage({ data, actions }) {
           })
         }}
         onClose={() => setQuickRegCode('')}
+      />
+
+      <IdentifyProductModal
+        open={Boolean(identifyContext)}
+        scannedCode={identifyContext?.code || ''}
+        formatLabel={identifyContext?.formatLabel || ''}
+        matchedVariants={identifyContext?.matchedVariants || []}
+        allVariants={data.variants}
+        products={data.products}
+        onSelect={(variant) => {
+          const ctx = identifyContext
+          setIdentifyContext(null)
+          applyVariantSelection(variant, ctx?.code || '', ctx?.formatLabel || '', {
+            fromSharedBarcode: true,
+          })
+        }}
+        onRegisterNew={() => {
+          const code = identifyContext?.code || ''
+          setIdentifyContext(null)
+          if (code) setQuickRegCode(code)
+        }}
+        onClose={() => setIdentifyContext(null)}
       />
     </div>
   )

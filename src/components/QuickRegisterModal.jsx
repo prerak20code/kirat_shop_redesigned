@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
-import { variantLabel } from '../lib/calculations'
+import { useEffect, useMemo, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { findVariantsByBarcode, variantLabel } from '../lib/calculations'
+import { generateShopBarcode } from '../lib/ids'
 
 export default function QuickRegisterModal({
   open,
@@ -11,6 +13,8 @@ export default function QuickRegisterModal({
   onClose,
 }) {
   const [mode, setMode] = useState('new') // 'new' | 'link'
+  const [codeToSave, setCodeToSave] = useState(scannedCode || '')
+  const [editingCode, setEditingCode] = useState(false)
   const [productId, setProductId] = useState(data.products[0]?.id || '__new__')
   const [newProductName, setNewProductName] = useState('')
   const [newProductCategory, setNewProductCategory] = useState('')
@@ -25,8 +29,14 @@ export default function QuickRegisterModal({
   const [error, setError] = useState('')
 
   useEffect(() => {
-    if (!open) return
+    if (!open) return undefined
+    const existingWithCode = scannedCode
+      ? findVariantsByBarcode(data, scannedCode)
+      : []
     setMode('new')
+    setCodeToSave(scannedCode || '')
+    // Auto-open the code editor when the scanned code is already shared by other variants
+    setEditingCode(existingWithCode.length > 0)
     setProductId(data.products[0]?.id || '__new__')
     setNewProductName('')
     setNewProductCategory('')
@@ -39,10 +49,28 @@ export default function QuickRegisterModal({
       data.variants.find((v) => !v.barcode)?.id || data.variants[0]?.id || ''
     )
     setError('')
+
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prevOverflow
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, scannedCode])
 
+  const sharedMatches = useMemo(() => {
+    const clean = String(codeToSave || '').trim()
+    if (!clean) return []
+    return findVariantsByBarcode(data, clean)
+  }, [data, codeToSave])
+
   if (!open) return null
+
+  const cleanScanned = String(scannedCode || '').trim()
+  const cleanCodeToSave = String(codeToSave || '').trim()
+  const codeWasChanged =
+    Boolean(cleanScanned) &&
+    cleanCodeToSave.toLowerCase() !== cleanScanned.toLowerCase()
 
   function handleCreate(e) {
     e.preventDefault()
@@ -52,7 +80,13 @@ export default function QuickRegisterModal({
       setError('Enter a product name (e.g. Stabilizer Shaft Rubber).')
       return
     }
-    if (!brand.trim() && !vehicle.trim() && !partNo.trim()) {
+    const effectiveCode = cleanCodeToSave || partNo.trim() || cleanScanned
+    // If the owner replaced a generic scanned code (e.g. RANE) with a custom code
+    // and left Part Number empty, save it into Part Number as if typed manually.
+    const effectivePartNo =
+      partNo.trim() || (codeWasChanged && cleanCodeToSave ? cleanCodeToSave : '')
+
+    if (!brand.trim() && !vehicle.trim() && !effectivePartNo) {
       setError('Enter at least a brand, supported vehicle, or part number.')
       return
     }
@@ -63,12 +97,12 @@ export default function QuickRegisterModal({
       newProductCategory,
       brand,
       vehicle,
-      partNo,
-      barcode: scannedCode,
+      partNo: effectivePartNo,
+      barcode: effectiveCode,
       stock: allowOpeningStock ? stock : '0',
       minStock,
     })
-    onRegistered(result.variantId, scannedCode)
+    onRegistered(result.variantId, effectiveCode)
   }
 
   function handleLink(e) {
@@ -78,11 +112,12 @@ export default function QuickRegisterModal({
       setError('Select an existing part variant to link.')
       return
     }
-    actions.updateVariantBarcode(linkVariantId, scannedCode)
-    onRegistered(linkVariantId, scannedCode)
+    const effectiveCode = cleanCodeToSave || cleanScanned
+    actions.updateVariantBarcode(linkVariantId, effectiveCode)
+    onRegistered(linkVariantId, effectiveCode)
   }
 
-  return (
+  const modalContent = (
     <div
       className="modal-backdrop"
       role="dialog"
@@ -95,8 +130,8 @@ export default function QuickRegisterModal({
             <span className="modal-kicker">FIRST-TIME PART REGISTRATION</span>
             <h3 id="quick-reg-title">New code scanned — save part once</h3>
             <p>
-              This code is not in your catalogue yet. Save the part and supported vehicle models
-              once; future scans will fill everything automatically.
+              Save the part and vehicle fit once. If the box QR is a common company name (like
+              RANE), you can change the saved code to the part number or a shop QR below.
             </p>
           </div>
           <button
@@ -110,9 +145,91 @@ export default function QuickRegisterModal({
         </div>
 
         <div className="scanned-code-banner">
-          <span>SCANNED CODE</span>
-          <strong className="mono">{scannedCode}</strong>
+          <div>
+            <span>{codeWasChanged ? 'CODE TO SAVE (EDITED)' : 'SCANNED CODE'}</span>
+            <strong className="mono">{cleanCodeToSave || cleanScanned || '—'}</strong>
+            {codeWasChanged && (
+              <span className="scanned-code-orig mono">
+                Original scan: {cleanScanned}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="scanned-code-edit-btn"
+            onClick={() => setEditingCode((v) => !v)}
+          >
+            {editingCode ? 'Done editing' : 'Change code'}
+          </button>
         </div>
+
+        {editingCode && (
+          <div className="edit-scanned-code-box">
+            <label htmlFor="qrEditableCode">
+              Change scanned code (saves to barcode &amp; part number if Part No. is blank)
+            </label>
+            <input
+              id="qrEditableCode"
+              type="text"
+              value={codeToSave}
+              onChange={(e) => setCodeToSave(e.target.value)}
+              placeholder="Enter part number or custom barcode / QR"
+            />
+            <div className="edit-code-actions">
+              <button
+                type="button"
+                className="ghost"
+                disabled={!partNo.trim()}
+                onClick={() => setCodeToSave(partNo.trim())}
+              >
+                Use Part No.
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={!cleanCodeToSave}
+                onClick={() => setPartNo(cleanCodeToSave)}
+              >
+                Copy to Part No.
+              </button>
+              {cleanScanned &&
+                brand.trim().toLowerCase() !== cleanScanned.toLowerCase() && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => setBrand(cleanScanned)}
+                  >
+                    Move &ldquo;{cleanScanned}&rdquo; to Brand
+                  </button>
+                )}
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setCodeToSave(generateShopBarcode(data.variants))}
+              >
+                Generate QR
+              </button>
+              {codeWasChanged && (
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => setCodeToSave(cleanScanned)}
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {sharedMatches.length > 0 && (
+          <div className="shared-barcode-warn" role="status">
+            <strong>Shared barcode warning:</strong> &ldquo;{cleanCodeToSave}&rdquo; is already
+            assigned to {sharedMatches.length} other{' '}
+            {sharedMatches.length === 1 ? 'product' : 'products'}. You can keep it as a shared
+            manufacturer code or change it above to the part number / a unique shop QR.
+          </div>
+        )}
 
         <div className="segmented-tabs" role="tablist">
           <button
@@ -191,7 +308,7 @@ export default function QuickRegisterModal({
                   id="qrBrand"
                   value={brand}
                   onChange={(e) => setBrand(e.target.value)}
-                  placeholder="e.g. RB1"
+                  placeholder="e.g. Rane"
                 />
               </div>
               <div>
@@ -200,7 +317,7 @@ export default function QuickRegisterModal({
                   id="qrPartNo"
                   value={partNo}
                   onChange={(e) => setPartNo(e.target.value)}
-                  placeholder="e.g. HNS-3309 C"
+                  placeholder="e.g. 221176292"
                 />
               </div>
             </div>
@@ -269,8 +386,8 @@ export default function QuickRegisterModal({
               ))}
             </select>
             <div className="hint muted">
-              Linking attaches <b>{scannedCode}</b> to the chosen variant so future scans pull it
-              up immediately.
+              Linking attaches <b>{cleanCodeToSave || cleanScanned}</b> to the chosen variant so
+              future scans pull it up immediately.
             </div>
             <div className="modal-foot">
               <button
@@ -289,4 +406,8 @@ export default function QuickRegisterModal({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalContent, document.body)
+    : modalContent
 }

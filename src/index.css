@@ -643,6 +643,16 @@ input:focus-visible, select:focus-visible { outline: 2px solid rgba(168, 201, 70
   background: var(--good-soft); color: var(--good); border: 1px solid #cce3d0;
 }
 .scanner-feedback.tone-warn { background: var(--amber-soft); color: var(--amber); border-color: #eedcb5; }
+.scanner-feedback-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.scanner-retry-btn {
+  flex-shrink: 0; border: 1px solid currentColor; background: var(--surface); color: inherit;
+  border-radius: 7px; padding: 6px 11px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+  transition: background .15s ease, opacity .15s ease;
+}
+.scanner-retry-btn:hover:not(:disabled) { background: rgba(255, 255, 255, .95); opacity: .9; }
+.scanner-retry-btn:disabled { opacity: .6; cursor: wait; }
 .scanner-manual-form { margin-top: 2px; }
 .scanner-manual-row { display: flex; align-items: center; gap: 8px; }
 .scanner-manual-row input { margin: 0; flex: 1; min-height: 42px; }
@@ -737,12 +747,150 @@ input:focus-visible, select:focus-visible { outline: 2px solid rgba(168, 201, 70
 
 /* Quick Register Modal */
 .scanned-code-banner {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 11px 14px; margin-bottom: 14px; border-radius: 9px;
   background: var(--rail); color: #f4f7ef;
 }
-.scanned-code-banner span { font-size: 9px; font-weight: 800; letter-spacing: .12em; color: var(--rail-muted); }
-.scanned-code-banner strong { font-size: 13px; color: var(--accent); }
+.scanned-code-banner span { display: block; font-size: 9px; font-weight: 800; letter-spacing: .12em; color: var(--rail-muted); }
+.scanned-code-banner strong { display: block; font-size: 13px; color: var(--accent); margin-top: 2px; }
+.scanned-code-orig {
+  margin-top: 3px; font-size: 9.5px !important; letter-spacing: .04em !important;
+  color: #a9b5a8 !important; font-weight: 600 !important;
+}
+.scanned-code-edit-btn {
+  flex-shrink: 0; height: 32px; padding: 0 11px; border-radius: 7px;
+  border: 1px solid rgba(212, 243, 107, .38); background: rgba(212, 243, 107, .14);
+  color: var(--accent); font-size: 11px; font-weight: 700; cursor: pointer;
+  white-space: nowrap; transition: background .14s ease, border-color .14s ease;
+}
+.scanned-code-edit-btn:hover {
+  background: rgba(212, 243, 107, .24); border-color: var(--accent);
+}
+.edit-scanned-code-box {
+  margin: -4px 0 14px; padding: 12px; border-radius: 9px;
+  border: 1px solid var(--line-strong); background: var(--surface-soft);
+}
+.edit-scanned-code-box input { margin-bottom: 8px; background: #fff; }
+.edit-code-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.edit-code-actions .ghost:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Part-Number Autocomplete & Ambiguous Barcode Identification Modal */
+.part-search { position: relative; width: 100%; }
+.part-search-input-wrap { position: relative; display: flex; align-items: center; }
+.part-search-input-wrap input {
+  margin: 0; width: 100%; padding-right: 36px; background: #fff;
+}
+.part-search-clear {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  width: 28px; height: 28px; border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--ink-faint); font-size: 12px; font-weight: 700;
+  cursor: pointer; display: grid; place-items: center;
+}
+.part-search-clear:hover {
+  background: var(--surface-muted); color: var(--ink-strong); border-color: var(--line);
+}
+.part-search-results.is-popover {
+  position: absolute; left: 0; right: 0; top: calc(100% + 5px); z-index: 45;
+  max-height: 310px; overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 10px;
+  box-shadow: var(--shadow-raised);
+}
+.part-search-results.is-inline {
+  margin-top: 10px; max-height: 320px; overflow-y: auto;
+  background: var(--surface-soft); border: 1px solid var(--line); border-radius: 10px;
+}
+.part-search-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 11px; border-bottom: 1px solid var(--line);
+  background: var(--surface-soft); color: var(--ink-faint);
+  font-family: var(--mono); font-size: 9.5px; font-weight: 700; letter-spacing: .04em;
+}
+.part-search-status, .part-search-empty {
+  padding: 13px 12px; font-size: 11.5px; color: var(--ink-soft); line-height: 1.45;
+}
+.part-search-fallback-btn { margin-top: 6px; font-size: 11px; font-weight: 700; }
+.part-search-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-bottom: 1px solid var(--line);
+  background: var(--surface); cursor: pointer;
+  transition: background .12s ease;
+}
+.part-search-item:last-child { border-bottom: none; }
+.part-search-item:hover, .part-search-item.is-active {
+  background: #f3f8e6;
+}
+.part-search-item.is-active {
+  box-shadow: inset 3px 0 0 var(--rail);
+}
+.part-search-item-main { min-width: 0; flex: 1; }
+.part-search-item-top {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-bottom: 3px;
+}
+.part-search-partno {
+  font-size: 13px; font-weight: 800; color: var(--ink-strong); letter-spacing: -.01em;
+}
+.part-search-dup-tag {
+  padding: 2px 6px; border-radius: 5px;
+  background: var(--amber-soft); border: 1px solid #eedcb5; color: var(--amber);
+  font-size: 9px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase;
+}
+.part-search-stock {
+  margin-left: auto; font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 5px;
+  background: var(--surface-muted); color: var(--ink-soft);
+}
+.part-search-stock.is-ok { background: var(--good-soft); color: var(--good); }
+.part-search-stock.is-low { background: var(--amber-soft); color: var(--amber); }
+.part-search-stock.is-out { background: #fbe9e7; color: var(--danger); }
+.part-search-item-details {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--ink-soft); line-height: 1.35;
+}
+.part-search-product { font-weight: 700; color: var(--ink); }
+.part-search-brand::before, .part-search-vehicle::before {
+  content: '·'; margin-right: 6px; color: var(--ink-faint);
+}
+.part-search-dup-meta {
+  margin-top: 3px; font-size: 10px; color: var(--ink-faint);
+}
+.part-search-select-btn {
+  height: 34px; padding: 0 12px; font-size: 11px; flex-shrink: 0;
+}
+
+.identify-modal { max-width: 600px; }
+.identify-count-pill {
+  padding: 4px 9px; border-radius: 6px; flex-shrink: 0;
+  background: rgba(212, 243, 107, .16); border: 1px solid rgba(212, 243, 107, .35);
+  color: var(--accent) !important; font-size: 10px !important; font-weight: 800;
+  letter-spacing: .06em !important;
+}
+.identify-message {
+  margin: 0 0 12px; padding: 10px 12px; border-radius: 8px;
+  background: var(--amber-soft); border: 1px solid #eedcb5; color: #7a5210;
+  font-size: 12px; font-weight: 600; line-height: 1.45;
+}
+.identify-scope-tabs { margin-bottom: 10px; width: 100%; display: flex; }
+.identify-scope-tabs button { flex: 1; text-align: center; }
+.identify-search-area { margin-bottom: 4px; }
+
+.stockin-part-search-block { margin-bottom: 12px; }
+.stockin-select-fallback { margin-top: 8px; }
+.stockin-select-fallback label { font-size: 9.5px; color: var(--ink-faint); margin-bottom: 5px; }
+
+.shared-barcode-warn {
+  margin: -6px 0 14px; padding: 9px 11px; border-radius: 8px;
+  background: var(--amber-soft); border: 1px solid #eedcb5; color: #7a5210;
+  font-size: 11px; line-height: 1.45;
+}
+.shared-barcode-warn strong { color: #5b3b06; }
+
+@media (max-width: 680px) {
+  .part-search-kbd-hint { display: none; }
+  .part-search-input-wrap input { min-height: 44px; font-size: 13.5px; }
+  .part-search-item { flex-direction: column; align-items: stretch; gap: 8px; padding: 11px 12px; }
+  .part-search-select-btn { width: 100%; height: 40px; font-size: 12px; }
+  .identify-modal { max-height: calc(100dvh - 20px); }
+  .part-search-results.is-inline { max-height: 42dvh; }
+}
 
 /* Printable QR Label Sheet */
 .label-builder {

@@ -2,9 +2,11 @@ import { useMemo, useState } from 'react'
 import { RegMark, ScanIcon } from '../components/Bits'
 import ScannerModal from '../components/ScannerModal'
 import QuickRegisterModal from '../components/QuickRegisterModal'
+import IdentifyProductModal from '../components/IdentifyProductModal'
+import PartNumberSearch from '../components/PartNumberSearch'
 import BillReceiptModal from '../components/BillReceiptModal'
 import {
-  findVariantByCode,
+  matchVariantsByCode,
   lastSaleFor,
   nextInvoiceNo,
   variantLabel,
@@ -39,10 +41,10 @@ export default function StockOutPage({ data, actions }) {
   const [cart, setCart] = useState([]) // [{ variantId, qty, price, priceEdited }]
 
   const [scanInput, setScanInput] = useState('')
-  const [manualVariantId, setManualVariantId] = useState('')
   const [scannerOpen, setScannerOpen] = useState(false)
   const [scannerFeedback, setScannerFeedback] = useState(null)
   const [quickRegCode, setQuickRegCode] = useState('')
+  const [identifyContext, setIdentifyContext] = useState(null)
 
   const [checkoutError, setCheckoutError] = useState('')
   const [confirmNegative, setConfirmNegative] = useState(false)
@@ -89,8 +91,10 @@ export default function StockOutPage({ data, actions }) {
 
   function handleCodeScanned({ code, formatLabel }) {
     const tag = formatLabel ? ` [${formatLabel}]` : ''
-    const matched = findVariantByCode(data, code)
-    if (matched) {
+    const match = matchVariantsByCode(data, code)
+
+    if (match.status === 'unique') {
+      const matched = match.variant
       const currentInCart = cart.find((x) => x.variantId === matched.id)?.qty || 0
       addVariantToCart(matched, 1)
       setScannerFeedback({
@@ -98,6 +102,20 @@ export default function StockOutPage({ data, actions }) {
         text: `Added ${variantLabel(data, matched)}${tag} — Qty in bill: ${currentInCart + 1}`,
       })
       return 'ok'
+    }
+
+    if (match.status === 'ambiguous') {
+      setScannerOpen(false)
+      setIdentifyContext({
+        code: match.normalizedCode,
+        formatLabel,
+        matchedVariants: match.variants,
+      })
+      setScannerFeedback({
+        tone: 'warn',
+        text: `Barcode "${match.normalizedCode}"${tag} matches ${match.variants.length} products — enter the part number to identify the product.`,
+      })
+      return 'ambiguous'
     }
 
     setScannerFeedback({
@@ -117,11 +135,22 @@ export default function StockOutPage({ data, actions }) {
     setScanInput('')
   }
 
-  function addSelectedManualVariant() {
-    const v = data.variants.find((x) => x.id === manualVariantId)
-    if (!v) return
-    addVariantToCart(v, 1)
-    setManualVariantId('')
+  function handlePartSearchSelect(variant, sharedContext = null) {
+    if (!variant) return
+    const currentInCart = cart.find((x) => x.variantId === variant.id)?.qty || 0
+    addVariantToCart(variant, 1)
+    const partNoText = variant.partNo ? ` (${variant.partNo})` : ''
+    if (sharedContext?.code) {
+      setScannerFeedback({
+        tone: 'ok',
+        text: `Added ${variantLabel(data, variant)}${partNoText} via shared barcode ${sharedContext.code} — Qty in bill: ${currentInCart + 1}`,
+      })
+    } else {
+      setScannerFeedback({
+        tone: 'ok',
+        text: `Added ${variantLabel(data, variant)}${partNoText} — Qty in bill: ${currentInCart + 1}`,
+      })
+    }
   }
 
   function updateItemQty(variantId, nextQty) {
@@ -308,31 +337,19 @@ export default function StockOutPage({ data, actions }) {
                 </form>
 
                 <div className="manual-pick-row">
-                  <select
-                    value={manualVariantId}
-                    onChange={(e) => setManualVariantId(e.target.value)}
-                    aria-label="Pick part manually"
-                  >
-                    <option value="">
-                      {data.variants.length
-                        ? 'Or pick part from catalogue…'
-                        : 'No parts in catalogue yet'}
-                    </option>
-                    {data.variants.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {variantLabel(data, v)}
-                        {v.partNo ? ` (${v.partNo})` : ''} — stock {v.stock}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="quick-action quick-action-secondary"
-                    disabled={!manualVariantId}
-                    onClick={addSelectedManualVariant}
-                  >
-                    + Add
-                  </button>
+                  <PartNumberSearch
+                    id="outPartSearch"
+                    variants={data.variants}
+                    products={data.products}
+                    placeholder={
+                      data.variants.length
+                        ? 'Or search by part number (min 2 chars)…'
+                        : 'No parts in catalogue yet'
+                    }
+                    ariaLabel="Search part by part number to add to bill"
+                    showStock
+                    onSelect={(variant) => handlePartSearchSelect(variant)}
+                  />
                 </div>
               </div>
             </div>
@@ -758,6 +775,26 @@ export default function StockOutPage({ data, actions }) {
           })
         }}
         onClose={() => setQuickRegCode('')}
+      />
+
+      <IdentifyProductModal
+        open={Boolean(identifyContext)}
+        scannedCode={identifyContext?.code || ''}
+        formatLabel={identifyContext?.formatLabel || ''}
+        matchedVariants={identifyContext?.matchedVariants || []}
+        allVariants={data.variants}
+        products={data.products}
+        onSelect={(variant) => {
+          const ctx = identifyContext
+          setIdentifyContext(null)
+          handlePartSearchSelect(variant, ctx)
+        }}
+        onRegisterNew={() => {
+          const code = identifyContext?.code || ''
+          setIdentifyContext(null)
+          if (code) setQuickRegCode(code)
+        }}
+        onClose={() => setIdentifyContext(null)}
       />
 
       <BillReceiptModal

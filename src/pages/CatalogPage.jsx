@@ -1,9 +1,13 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { RegMark, DimLine, ScanIcon } from '../components/Bits'
 import ScannerModal from '../components/ScannerModal'
 import QuickRegisterModal from '../components/QuickRegisterModal'
 import QRLabelModal from '../components/QRLabelModal'
-import { findVariantByCode, variantLabel } from '../lib/calculations'
+import {
+  findVariantsByBarcode,
+  findVariantsByCode,
+  variantLabel,
+} from '../lib/calculations'
 import { generateShopBarcode } from '../lib/ids'
 
 export default function CatalogPage({ data, actions }) {
@@ -25,6 +29,11 @@ export default function CatalogPage({ data, actions }) {
   const [labelModalOpen, setLabelModalOpen] = useState(false)
   const [labelVariantIds, setLabelVariantIds] = useState([])
 
+  const sharedBarcodeMatches = useMemo(() => {
+    if (!vBarcode.trim()) return []
+    return findVariantsByBarcode(data, vBarcode)
+  }, [data, vBarcode])
+
   function submitProduct(e) {
     e.preventDefault()
     if (!pName.trim()) return
@@ -42,23 +51,27 @@ export default function CatalogPage({ data, actions }) {
       setFormError('Add a product family first before adding a variant.')
       return
     }
-    if (vBarcode.trim()) {
-      const conflict = findVariantByCode(data, vBarcode)
-      if (conflict && conflict.barcode?.toLowerCase() === vBarcode.trim().toLowerCase()) {
-        setFormError(
-          `Code "${vBarcode.trim()}" is already assigned to ${variantLabel(data, conflict)}.`
-        )
-        return
-      }
-    }
+    const cleanBarcode = vBarcode.trim()
+    const existingShared = cleanBarcode ? findVariantsByBarcode(data, cleanBarcode) : []
+
     actions.addVariant(productId, {
       brand: vBrand,
       vehicle: vVehicle,
       partNo: vPartNo,
-      barcode: vBarcode,
+      barcode: cleanBarcode,
       stock: vStock,
       minStock: vMin,
     })
+
+    if (existingShared.length > 0) {
+      setScanBanner({
+        tone: 'warn',
+        text: `Saved variant with shared barcode "${cleanBarcode}" (now shared across ${existingShared.length + 1} variants). Scanning it will prompt for the part number.`,
+      })
+    } else {
+      setScanBanner(null)
+    }
+
     setVBrand('')
     setVVehicle('')
     setVPartNo('')
@@ -71,16 +84,33 @@ export default function CatalogPage({ data, actions }) {
     const tag = formatLabel ? ` (${formatLabel})` : ''
     if (scannerMode === 'field') {
       setVBarcode(code)
-      setScanBanner({ tone: 'ok', text: `Captured code ${code}${tag} into variant form.` })
+      const shared = findVariantsByBarcode(data, code)
+      if (shared.length > 0) {
+        setScanBanner({
+          tone: 'warn',
+          text: `Captured shared barcode ${code}${tag} (already assigned to ${shared.length} variant${shared.length === 1 ? '' : 's'}). You can still save this variant.`,
+        })
+      } else {
+        setScanBanner({ tone: 'ok', text: `Captured code ${code}${tag} into variant form.` })
+      }
       return 'ok'
     }
-    const existing = findVariantByCode(data, code)
-    if (existing) {
+    const matches = findVariantsByCode(data, code)
+    if (matches.length === 1) {
+      const existing = matches[0]
       setScanBanner({
         tone: 'ok',
-        text: `Code ${code}${tag} is already registered: ${variantLabel(data, existing)} (${existing.stock} in stock).`,
+        text: `Code ${code}${tag} is already registered: ${variantLabel(data, existing)} (${existing.stock} in stock). If another product shares this manufacturer barcode, enter it in Add a variant below.`,
       })
       return 'ok'
+    }
+    if (matches.length > 1) {
+      setVBarcode(code)
+      setScanBanner({
+        tone: 'warn',
+        text: `Shared barcode "${code}"${tag} is already associated with ${matches.length} products. It has been filled into Add a variant below if you want to register another product with the same barcode.`,
+      })
+      return 'ambiguous'
     }
     setQuickRegCode(code)
     return 'unknown'
@@ -199,7 +229,7 @@ export default function CatalogPage({ data, actions }) {
                 onChange={(e) => setVPartNo(e.target.value)}
                 placeholder="e.g. HNS-3309 C"
               />
-              <label htmlFor="vBarcode">Unique QR / 1D barcode</label>
+              <label htmlFor="vBarcode">QR / 1D barcode (unique or shared manufacturer code)</label>
               <div className="input-with-actions">
                 <input
                   id="vBarcode"
@@ -225,6 +255,21 @@ export default function CatalogPage({ data, actions }) {
                   </button>
                 </div>
               </div>
+              {sharedBarcodeMatches.length > 0 && (
+                <div className="shared-barcode-warn" role="status">
+                  <strong>Shared barcode warning:</strong> &ldquo;{vBarcode.trim()}&rdquo; is
+                  already associated with {sharedBarcodeMatches.length} other{' '}
+                  {sharedBarcodeMatches.length === 1 ? 'product' : 'products'} (
+                  {sharedBarcodeMatches
+                    .slice(0, 3)
+                    .map((v) => v.partNo || variantLabel(data, v))
+                    .join(', ')}
+                  {sharedBarcodeMatches.length > 3
+                    ? ` +${sharedBarcodeMatches.length - 3} more`
+                    : ''}
+                  ). You can still save — scanning this barcode will prompt for the part number.
+                </div>
+              )}
               <div className="row">
                 <div>
                   <label htmlFor="vStock">Opening stock</label>

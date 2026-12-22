@@ -21,6 +21,7 @@ export default function ScannerModal({
 }) {
   const adapterRef = useRef(null)
   const fileInputRef = useRef(null)
+  const lastPhotoFileRef = useRef(null)
   const onScanRef = useRef(onScan)
   const onCloseRef = useRef(onClose)
   const soundEnabledRef = useRef(true)
@@ -47,7 +48,9 @@ export default function ScannerModal({
   const [focusRing, setFocusRing] = useState(null)
   const [verifyingText, setVerifyingText] = useState('')
   const [photoBusy, setPhotoBusy] = useState(false)
+  const [photoBusyLabel, setPhotoBusyLabel] = useState('Reading photo…')
   const [photoNotice, setPhotoNotice] = useState(null)
+  const [canRetryEnhanced, setCanRetryEnhanced] = useState(false)
 
   useEffect(() => {
     onScanRef.current = onScan
@@ -67,8 +70,10 @@ export default function ScannerModal({
     let cancelled = false
     let verifyTimer = null
     lastCodeRef.current = { code: '', at: 0 }
+    lastPhotoFileRef.current = null
     setVerifyingText('')
     setPhotoNotice(null)
+    setCanRetryEnhanced(false)
     setTorchSupported(false)
     setTorchOn(false)
     setZoomCaps({ supported: false, min: 1, max: 1, step: 0.1, value: 1 })
@@ -79,6 +84,8 @@ export default function ScannerModal({
     const handleDetected = (payload) => {
       setVerifyingText('')
       setPhotoNotice(null)
+      setCanRetryEnhanced(false)
+      lastPhotoFileRef.current = null
       const now = Date.now()
       if (
         payload.source === 'camera' &&
@@ -91,7 +98,7 @@ export default function ScannerModal({
 
       const result = onScanRef.current?.(payload)
       if (soundEnabledRef.current) {
-        playScanBeep(result === 'unknown' ? 'unknown' : 'ok')
+        playScanBeep(result === 'ok' ? 'ok' : 'unknown')
       }
       if (mode === 'single') {
         onCloseRef.current?.()
@@ -200,7 +207,7 @@ export default function ScannerModal({
     setPhotoNotice(null)
     const result = onScanRef.current?.(payload)
     if (soundEnabledRef.current) {
-      playScanBeep(result === 'unknown' ? 'unknown' : 'ok')
+      playScanBeep(result === 'ok' ? 'ok' : 'unknown')
     }
     setManualCode('')
     if (mode === 'single') {
@@ -208,27 +215,36 @@ export default function ScannerModal({
     }
   }
 
-  async function handlePhotoSelected(e) {
-    const file = e.target.files?.[0]
-    // Reset input so uploading the same photo twice in continuous mode works
-    e.target.value = ''
+  async function runPhotoScan(file, { enhanced = false } = {}) {
     if (!file) return
-
     setPhotoBusy(true)
+    setPhotoBusyLabel(enhanced ? 'Running enhanced scan…' : 'Reading photo…')
     setPhotoNotice(null)
     try {
-      const decoded = await scanImageFile(file)
+      const decoded = await scanImageFile(file, { enhanced })
       if (!decoded) {
         if (soundEnabledRef.current) playScanBeep('unknown')
-        setPhotoNotice({
-          tone: 'warn',
-          text: 'No readable barcode or QR code found in this photo. Try a sharper angle without glossy tape glare.',
-        })
+        if (!enhanced) {
+          setCanRetryEnhanced(true)
+          setPhotoNotice({
+            tone: 'warn',
+            text: 'No barcode read on standard pass. Retry enhanced scan for inverted, rotated, glossy, or small labels.',
+          })
+        } else {
+          setCanRetryEnhanced(false)
+          setPhotoNotice({
+            tone: 'warn',
+            text: 'Still no readable barcode after enhanced scan. Try a closer angle without glare or enter the code manually.',
+          })
+        }
         return
       }
+
+      setCanRetryEnhanced(false)
+      lastPhotoFileRef.current = null
       const result = onScanRef.current?.(decoded)
       if (soundEnabledRef.current) {
-        playScanBeep(result === 'unknown' ? 'unknown' : 'ok')
+        playScanBeep(result === 'ok' ? 'ok' : 'unknown')
       }
       if (mode === 'single') {
         onCloseRef.current?.()
@@ -239,13 +255,31 @@ export default function ScannerModal({
         })
       }
     } catch {
+      setCanRetryEnhanced(false)
       setPhotoNotice({
         tone: 'warn',
         text: 'Could not process that image file. Try a PNG or JPG photo of the label.',
       })
     } finally {
       setPhotoBusy(false)
+      setPhotoBusyLabel('Reading photo…')
     }
+  }
+
+  async function handlePhotoSelected(e) {
+    const file = e.target.files?.[0]
+    // Reset input so uploading the same photo twice in continuous mode works
+    e.target.value = ''
+    if (!file) return
+
+    lastPhotoFileRef.current = file
+    setCanRetryEnhanced(false)
+    await runPhotoScan(file, { enhanced: false })
+  }
+
+  async function handleRetryEnhancedPhoto() {
+    if (!lastPhotoFileRef.current || photoBusy) return
+    await runPhotoScan(lastPhotoFileRef.current, { enhanced: true })
   }
 
   async function toggleTorch() {
@@ -355,7 +389,7 @@ export default function ScannerModal({
                   disabled={photoBusy}
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  {photoBusy ? 'Reading photo…' : 'Upload / Scan Label Photo'}
+                  {photoBusy ? photoBusyLabel : 'Upload / Scan Label Photo'}
                 </button>
               </div>
             )}
@@ -395,7 +429,7 @@ export default function ScannerModal({
                 disabled={photoBusy}
                 onClick={() => fileInputRef.current?.click()}
               >
-                {photoBusy ? 'Reading photo…' : 'Scan photo'}
+                {photoBusy ? photoBusyLabel : 'Scan photo'}
               </button>
 
               {zoomPresets.length > 1 && (
@@ -442,7 +476,19 @@ export default function ScannerModal({
 
           {photoNotice && (
             <div className={`scanner-feedback tone-${photoNotice.tone || 'ok'}`}>
-              {photoNotice.text}
+              <div className="scanner-feedback-row">
+                <span>{photoNotice.text}</span>
+                {canRetryEnhanced && lastPhotoFileRef.current && (
+                  <button
+                    type="button"
+                    className="scanner-retry-btn"
+                    disabled={photoBusy}
+                    onClick={handleRetryEnhancedPhoto}
+                  >
+                    {photoBusy ? 'Retrying…' : 'Retry enhanced scan'}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
