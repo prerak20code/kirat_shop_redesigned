@@ -14,6 +14,8 @@ import {
   applyUndoSale,
   buildBuyerLedgerEntries,
   buildSupplierLedgerEntries,
+  calculateBillPricing,
+  calculateLineDiscount,
   getBuyerLedgerSummary,
   getSupplierLedgerSummary,
   getTransactionBalance,
@@ -717,4 +719,137 @@ test('Deletion and undo safeguards protect financial history while permitting cl
   )
   assert.equal(supplierEntries.length, 1)
   assert.equal(supplierEntries[0].partInfo.productName, 'Unavailable product')
+})
+
+test('Per-item and bill-level discounts compute, validate, persist to ledger, and survive undoSale', () => {
+  const makeId = createIdMaker('disc')
+  let state = createBaseState()
+
+  // Percent and flat line discounts
+  const pctLine = calculateLineDiscount(2, 1000, 'percent', 10)
+  assert.equal(pctLine.ok, true)
+  assert.equal(pctLine.discountAmount, 200)
+  assert.equal(pctLine.netAmount, 1800)
+  assert.equal(pctLine.effectiveUnitPrice, 900)
+
+  assert.equal(calculateLineDiscount(1, 500, 'amount', 600).ok, false)
+  assert.equal(calculateLineDiscount(1, 500, 'percent', 120).ok, false)
+  assert.equal(calculateLineDiscount(1, 500, 'amount', -5).ok, false)
+
+  // Combined item + bill discount
+  const pricing = calculateBillPricing(
+    [
+      { variantId: 'v1', qty: 2, price: 1000, discountType: 'percent', discountValue: 10 }, // 2000 - 200 = 1800
+      { variantId: 'v2', qty: 1, price: 1200, discountType: 'amount', discountValue: 200 }, // 1200 - 200 = 1000
+    ],
+    { type: 'amount', value: 300 }
+  )
+  assert.equal(pricing.ok, true)
+  assert.equal(pricing.subtotalAmount, 3200)
+  assert.equal(pricing.itemDiscountTotal, 400)
+  assert.equal(pricing.afterItemDiscountAmount, 2800)
+  assert.equal(pricing.billDiscountAmount, 300)
+  assert.equal(pricing.totalDiscountAmount, 700)
+  assert.equal(pricing.totalAmount, 2500)
+
+  // Initial payment exceeding DISCOUNTED final total is rejected
+  const overPay = applyRecordBill(
+    state,
+    {
+      buyerId: 'b1',
+      date: '2026-12-20',
+      invoiceNo: 'INV-D1',
+      items: [
+        { variantId: 'v1', qty: 2, price: 1000, discountType: 'percent', discountValue: 10 },
+        { variantId: 'v2', qty: 1, price: 1200, discountType: 'amount', discountValue: 200 },
+      ],
+      billDiscount: { type: 'amount', value: 300 },
+      initialPayment: { amount: 2600, method: 'Cash', date: '2026-12-20' },
+    },
+    makeId
+  )
+  assert.equal(overPay.ok, false)
+
+  // Valid discounted bill with full payment = ₹2,500
+  const okBill = applyRecordBill(
+    state,
+    {
+      buyerId: 'b1',
+      date: '2026-12-20',
+      invoiceNo: 'INV-D2',
+      items: [
+        { variantId: 'v1', qty: 2, price: 1000, discountType: 'percent', discountValue: 10 },
+        { variantId: 'v2', qty: 1, price: 1200, discountType: 'amount', discountValue: 200 },
+      ],
+      billDiscount: { type: 'amount', value: 300 },
+      initialPayment: { amount: 2500, method: 'UPI', date: '2026-12-20' },
+    },
+    makeId
+  )
+  assert.equal(okBill.ok, true)
+  assert.equal(okBill.bill.totalAmount, 2500)
+  assert.equal(okBill.payment.amount, 2500)
+  assert.equal(
+    getTransactionBalance(okBill.state, 'bill', okBill.bill.id).statusLabel,
+    'Paid'
+  )
+
+  const entries = buildBuyerLedgerEntries(okBill.state, 'b1')
+  assert.equal(entries[0].subtotalAmount, 3200)
+  assert.equal(entries[0].itemDiscountTotal, 400)
+  assert.equal(entries[0].billDiscountAmount, 300)
+  assert.equal(entries[0].totalAmount, 2500)
+
+  // Unpaid discounted bill: undoing one line recomputes remaining bill accurately
+  const unpaidBill = applyRecordBill(
+    state,
+    {
+      buyerId: 'b1',
+      date: '2026-12-21',
+      invoiceNo: 'INV-D3',
+      items: [
+        { variantId: 'v1', qty: 2, price: 1000, discountType: 'percent', discountValue: 10 }, // net 1800
+        { variantId: 'v2', qty: 1, price: 1200, discountType: 'amount', discountValue: 200 }, // net 1000
+      ],
+      billDiscount: { type: 'amount', value: 300 },
+    },
+    makeId
+  )
+  assert.equal(unpaidBill.ok, true)
+  const v2Sale = unpaidBill.state.sales.find(
+    (s) => s.billId === unpaidBill.bill.id && s.variantId === 'v2'
+  )
+  const afterUndo = applyUndoSale(unpaidBill.state, v2Sale.id)
+  assert.equal(afterUndo.ok, true)
+  const updatedBill = afterUndo.state.bills.find((b) => b.id === unpaidBill.bill.id)
+  assert.equal(updatedBill.subtotalAmount, 2000)
+  assert.equal(updatedBill.itemDiscountTotal, 200)
+  assert.equal(updatedBill.billDiscountAmount, 300)
+  assert.equal(updatedBill.totalAmount, 1500)
+
+  // Selected supplier cost basis persists on bill item and linked sale record
+  const costBill = applyRecordBill(
+    state,
+    {
+      buyerId: 'b1',
+      date: '2026-12-22',
+      invoiceNo: 'INV-COST1',
+      items: [
+        {
+          variantId: 'v1',
+          qty: 2,
+          price: 900,
+          costBasisSupplierId: 's1',
+          costBasisUnitCost: 650,
+        },
+      ],
+    },
+    makeId
+  )
+  assert.equal(costBill.ok, true)
+  assert.equal(costBill.bill.items[0].costBasisSupplierId, 's1')
+  assert.equal(costBill.bill.items[0].costBasisUnitCost, 650)
+  const costSale = costBill.state.sales.find((s) => s.billId === costBill.bill.id)
+  assert.equal(costSale.costBasisSupplierId, 's1')
+  assert.equal(costSale.costBasisUnitCost, 650)
 })

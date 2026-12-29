@@ -292,12 +292,13 @@ export function useShopData() {
   }, [])
 
   const recordBill = useCallback(
-    ({ buyerId, date, invoiceNo, items, initialPayment = null }) => {
+    ({ buyerId, date, invoiceNo, items, billDiscount = null, initialPayment = null }) => {
       const payload = {
         buyerId,
         date: date || todayStr(),
         invoiceNo,
         items,
+        billDiscount,
         initialPayment,
       }
       const idBatch = createIdBatch()

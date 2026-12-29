@@ -276,13 +276,36 @@ export function buildBuyerLedgerEntries(state, buyerId) {
       statusLabel: balance.statusLabel,
       openingPaidAmount: balance.openingPaidAmount,
       payments: balance.payments,
-      lineItems: items.map((item) => ({
-        variantId: item.variantId,
-        qty: Number(item.qty) || 0,
-        unitPrice: Number(item.price) || 0,
-        lineTotal: roundMoney((Number(item.qty) || 0) * (Number(item.price) || 0)),
-        ...resolveLineItemInfo(state, item.variantId),
-      })),
+      lineItems: items.map((item) => {
+        const qty = Number(item.qty) || 0
+        const unitPrice = Number(item.price) || 0
+        const grossLine = roundMoney(qty * unitPrice)
+        const discountAmount = roundMoney(Math.max(0, Number(item.discountAmount) || 0))
+        const netLine =
+          Number.isFinite(Number(item.netAmount)) && item.netAmount !== undefined
+            ? roundMoney(Math.max(0, Number(item.netAmount)))
+            : roundMoney(Math.max(0, grossLine - discountAmount))
+        return {
+          variantId: item.variantId,
+          qty,
+          unitPrice,
+          grossLine,
+          discountType: item.discountType || 'amount',
+          discountValue: Number(item.discountValue) || 0,
+          discountAmount,
+          lineTotal: netLine,
+          ...resolveLineItemInfo(state, item.variantId),
+        }
+      }),
+      subtotalAmount:
+        Number.isFinite(Number(bill.subtotalAmount)) && bill.subtotalAmount !== undefined
+          ? roundMoney(Number(bill.subtotalAmount))
+          : balance.total,
+      itemDiscountTotal: roundMoney(Math.max(0, Number(bill.itemDiscountTotal) || 0)),
+      billDiscountType: bill.billDiscountType || 'amount',
+      billDiscountValue: Number(bill.billDiscountValue) || 0,
+      billDiscountAmount: roundMoney(Math.max(0, Number(bill.billDiscountAmount) || 0)),
+      totalDiscountAmount: roundMoney(Math.max(0, Number(bill.totalDiscountAmount) || 0)),
       record: bill,
       sortOrder: index,
     })
@@ -791,23 +814,248 @@ export function applyRecordPurchase(
   return { ok: true, state: nextState, purchase: purchaseRecord, payment: createdPayment }
 }
 
+export function calculateLineDiscount(qty, price, discountType = 'amount', discountValue = 0) {
+  const cleanQty = Math.max(0, Number(qty) || 0)
+  const cleanPrice = Math.max(0, Number(price) || 0)
+  const grossAmount = roundMoney(cleanQty * cleanPrice)
+  const type = discountType === 'percent' ? 'percent' : 'amount'
+  const rawEmpty = discountValue === '' || discountValue === null || discountValue === undefined
+  const numeric = rawEmpty ? 0 : Number(discountValue)
+
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return {
+      ok: false,
+      error: 'Item discount cannot be negative.',
+      grossAmount,
+      discountType: type,
+      discountValue: 0,
+      discountAmount: 0,
+      netAmount: grossAmount,
+      effectiveUnitPrice: cleanQty > 0 ? roundMoney(grossAmount / cleanQty) : 0,
+    }
+  }
+
+  let discountAmount = 0
+  if (type === 'percent') {
+    if (numeric > 100 + EPSILON) {
+      return {
+        ok: false,
+        error: 'Item discount percentage cannot exceed 100%.',
+        grossAmount,
+        discountType: type,
+        discountValue: numeric,
+        discountAmount: 0,
+        netAmount: grossAmount,
+        effectiveUnitPrice: cleanQty > 0 ? roundMoney(grossAmount / cleanQty) : 0,
+      }
+    }
+    discountAmount = roundMoney((grossAmount * Math.min(numeric, 100)) / 100)
+  } else {
+    if (numeric > grossAmount + EPSILON) {
+      return {
+        ok: false,
+        error: 'Item discount cannot exceed the line subtotal.',
+        grossAmount,
+        discountType: type,
+        discountValue: numeric,
+        discountAmount: 0,
+        netAmount: grossAmount,
+        effectiveUnitPrice: cleanQty > 0 ? roundMoney(grossAmount / cleanQty) : 0,
+      }
+    }
+    discountAmount = Math.min(roundMoney(numeric), grossAmount)
+  }
+
+  const netAmount = roundMoney(Math.max(0, grossAmount - discountAmount))
+  return {
+    ok: true,
+    error: '',
+    grossAmount,
+    discountType: type,
+    discountValue: roundMoney(numeric),
+    discountAmount,
+    netAmount,
+    effectiveUnitPrice: cleanQty > 0 ? roundMoney(netAmount / cleanQty) : 0,
+  }
+}
+
+export function calculateBillPricing(items = [], billDiscount = null) {
+  const safeItems = Array.isArray(items) ? items : []
+  const computedItems = []
+  let totalUnits = 0
+  let subtotalAmount = 0
+  let itemDiscountTotal = 0
+
+  for (const item of safeItems) {
+    const qty = Number(item.qty) || 0
+    const price = Number(item.price) || 0
+    const lineCalc = calculateLineDiscount(
+      qty,
+      price,
+      item.discountType,
+      item.discountValue
+    )
+    if (!lineCalc.ok) {
+      return {
+        ok: false,
+        error: lineCalc.error,
+        items: [],
+        totalUnits: 0,
+        subtotalAmount: 0,
+        itemDiscountTotal: 0,
+        afterItemDiscountAmount: 0,
+        billDiscountType: billDiscount?.type === 'percent' ? 'percent' : 'amount',
+        billDiscountValue: 0,
+        billDiscountAmount: 0,
+        totalDiscountAmount: 0,
+        totalAmount: 0,
+      }
+    }
+    totalUnits += qty
+    subtotalAmount += lineCalc.grossAmount
+    itemDiscountTotal += lineCalc.discountAmount
+    computedItems.push({
+      variantId: item.variantId,
+      qty,
+      price,
+      discountType: lineCalc.discountType,
+      discountValue: lineCalc.discountValue,
+      discountAmount: lineCalc.discountAmount,
+      netAmount: lineCalc.netAmount,
+      grossAmount: lineCalc.grossAmount,
+      effectiveUnitPrice: lineCalc.effectiveUnitPrice,
+      costBasisSupplierId: item.costBasisSupplierId || null,
+      costBasisUnitCost:
+        item.costBasisUnitCost !== null &&
+        item.costBasisUnitCost !== undefined &&
+        Number.isFinite(Number(item.costBasisUnitCost))
+          ? roundMoney(item.costBasisUnitCost)
+          : null,
+    })
+  }
+
+  subtotalAmount = roundMoney(subtotalAmount)
+  itemDiscountTotal = roundMoney(itemDiscountTotal)
+  const afterItemDiscountAmount = roundMoney(Math.max(0, subtotalAmount - itemDiscountTotal))
+
+  const billDiscountType = billDiscount?.type === 'percent' ? 'percent' : 'amount'
+  const rawBillDisc = billDiscount?.value
+  const billDiscEmpty = rawBillDisc === '' || rawBillDisc === null || rawBillDisc === undefined
+  const billDiscNum = billDiscEmpty ? 0 : Number(rawBillDisc)
+
+  if (!Number.isFinite(billDiscNum) || billDiscNum < 0) {
+    return {
+      ok: false,
+      error: 'Bill discount cannot be negative.',
+      items: computedItems,
+      totalUnits,
+      subtotalAmount,
+      itemDiscountTotal,
+      afterItemDiscountAmount,
+      billDiscountType,
+      billDiscountValue: 0,
+      billDiscountAmount: 0,
+      totalDiscountAmount: itemDiscountTotal,
+      totalAmount: afterItemDiscountAmount,
+    }
+  }
+
+  let billDiscountAmount = 0
+  if (billDiscountType === 'percent') {
+    if (billDiscNum > 100 + EPSILON) {
+      return {
+        ok: false,
+        error: 'Bill discount percentage cannot exceed 100%.',
+        items: computedItems,
+        totalUnits,
+        subtotalAmount,
+        itemDiscountTotal,
+        afterItemDiscountAmount,
+        billDiscountType,
+        billDiscountValue: billDiscNum,
+        billDiscountAmount: 0,
+        totalDiscountAmount: itemDiscountTotal,
+        totalAmount: afterItemDiscountAmount,
+      }
+    }
+    billDiscountAmount = roundMoney((afterItemDiscountAmount * Math.min(billDiscNum, 100)) / 100)
+  } else {
+    if (billDiscNum > afterItemDiscountAmount + EPSILON) {
+      return {
+        ok: false,
+        error: 'Bill discount cannot exceed the subtotal after item discounts.',
+        items: computedItems,
+        totalUnits,
+        subtotalAmount,
+        itemDiscountTotal,
+        afterItemDiscountAmount,
+        billDiscountType,
+        billDiscountValue: billDiscNum,
+        billDiscountAmount: 0,
+        totalDiscountAmount: itemDiscountTotal,
+        totalAmount: afterItemDiscountAmount,
+      }
+    }
+    billDiscountAmount = Math.min(roundMoney(billDiscNum), afterItemDiscountAmount)
+  }
+
+  const totalDiscountAmount = roundMoney(itemDiscountTotal + billDiscountAmount)
+  const totalAmount = roundMoney(Math.max(0, afterItemDiscountAmount - billDiscountAmount))
+
+  return {
+    ok: true,
+    error: '',
+    items: computedItems,
+    totalUnits,
+    subtotalAmount,
+    itemDiscountTotal,
+    afterItemDiscountAmount,
+    billDiscountType,
+    billDiscountValue: roundMoney(billDiscNum),
+    billDiscountAmount,
+    totalDiscountAmount,
+    totalAmount,
+  }
+}
+
 export function applyRecordBill(
   state,
-  { buyerId, date, invoiceNo, items, initialPayment = null },
+  { buyerId, date, invoiceNo, items, billDiscount = null, initialPayment = null },
   makeId
 ) {
   if (!buyerId || !Array.isArray(items) || items.length === 0) {
     return { ok: false, error: 'Select a buyer and add at least one item.', state }
   }
-  const cleanItems = items.map((item) => ({
+  const pricing = calculateBillPricing(items, billDiscount)
+  if (!pricing.ok) return { ok: false, error: pricing.error, state }
+
+  const cleanItems = pricing.items.map((item) => ({
     variantId: item.variantId,
-    qty: Number(item.qty) || 0,
-    price: Number(item.price) || 0,
+    qty: item.qty,
+    price: item.price,
+    discountType: item.discountType,
+    discountValue: item.discountValue,
+    discountAmount: item.discountAmount,
+    netAmount: item.netAmount,
+    ...(item.costBasisSupplierId
+      ? {
+          costBasisSupplierId: item.costBasisSupplierId,
+          costBasisUnitCost: item.costBasisUnitCost,
+        }
+      : {}),
   }))
-  const totalUnits = cleanItems.reduce((sum, x) => sum + x.qty, 0)
-  const totalAmount = roundMoney(
-    cleanItems.reduce((sum, x) => sum + x.qty * x.price, 0)
-  )
+  const {
+    totalUnits,
+    subtotalAmount,
+    itemDiscountTotal,
+    afterItemDiscountAmount,
+    billDiscountType,
+    billDiscountValue,
+    billDiscountAmount,
+    totalDiscountAmount,
+    totalAmount,
+  } = pricing
+
   const payCheck = validateInitialPaymentInput(initialPayment, totalAmount)
   if (!payCheck.ok) return { ok: false, error: payCheck.error, state }
 
@@ -820,6 +1068,13 @@ export function applyRecordBill(
     date: billDate,
     items: cleanItems,
     totalUnits,
+    subtotalAmount,
+    itemDiscountTotal,
+    afterItemDiscountAmount,
+    billDiscountType,
+    billDiscountValue,
+    billDiscountAmount,
+    totalDiscountAmount,
     totalAmount,
     paymentTrackingStatus: TRACKING_STATUS.TRACKED,
     openingPaidAmount: 0,
@@ -836,6 +1091,16 @@ export function applyRecordBill(
       variantId: item.variantId,
       price: item.price,
       qty: item.qty,
+      discountType: item.discountType,
+      discountValue: item.discountValue,
+      discountAmount: item.discountAmount,
+      netAmount: item.netAmount,
+      ...(item.costBasisSupplierId
+        ? {
+            costBasisSupplierId: item.costBasisSupplierId,
+            costBasisUnitCost: item.costBasisUnitCost,
+          }
+        : {}),
       date: billDate,
       paymentTrackingStatus: TRACKING_STATUS.TRACKED,
       openingPaidAmount: 0,
@@ -977,17 +1242,51 @@ export function applyUndoSale(state, saleId) {
           if (b.id !== s.billId) return b
           const remainingSales = nextSales.filter((x) => x.billId === b.id)
           if (remainingSales.length === 0) return null
-          return {
-            ...b,
-            items: remainingSales.map((x) => ({
+          const remainingPricing = calculateBillPricing(
+            remainingSales.map((x) => ({
               variantId: x.variantId,
               qty: x.qty,
               price: x.price,
+              discountType: x.discountType || 'amount',
+              discountValue: x.discountValue || 0,
             })),
-            totalUnits: remainingSales.reduce((sum, x) => sum + x.qty, 0),
-            totalAmount: roundMoney(
-              remainingSales.reduce((sum, x) => sum + x.qty * x.price, 0)
-            ),
+            {
+              type: b.billDiscountType || 'amount',
+              value: b.billDiscountValue || 0,
+            }
+          )
+          const safePricing = remainingPricing.ok
+            ? remainingPricing
+            : calculateBillPricing(
+                remainingSales.map((x) => ({
+                  variantId: x.variantId,
+                  qty: x.qty,
+                  price: x.price,
+                  discountType: x.discountType || 'amount',
+                  discountValue: x.discountValue || 0,
+                })),
+                null
+              )
+          return {
+            ...b,
+            items: safePricing.items.map((x) => ({
+              variantId: x.variantId,
+              qty: x.qty,
+              price: x.price,
+              discountType: x.discountType,
+              discountValue: x.discountValue,
+              discountAmount: x.discountAmount,
+              netAmount: x.netAmount,
+            })),
+            totalUnits: safePricing.totalUnits,
+            subtotalAmount: safePricing.subtotalAmount,
+            itemDiscountTotal: safePricing.itemDiscountTotal,
+            afterItemDiscountAmount: safePricing.afterItemDiscountAmount,
+            billDiscountType: safePricing.billDiscountType,
+            billDiscountValue: safePricing.billDiscountValue,
+            billDiscountAmount: safePricing.billDiscountAmount,
+            totalDiscountAmount: safePricing.totalDiscountAmount,
+            totalAmount: safePricing.totalAmount,
           }
         })
         .filter(Boolean)

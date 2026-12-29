@@ -57,6 +57,278 @@ export function buyerAvgPrice(state, buyerId) {
   return list.reduce((sum, s) => sum + (Number(s.price) || 0) * Number(s.qty), 0) / units
 }
 
+/**
+ * Compute weighted average purchase cost for a variant across all recorded
+ * purchases, plus a per-supplier breakdown sorted by most recent purchase.
+ */
+export function variantPurchaseCostInfo(state, variantId) {
+  const purchases = Array.isArray(state?.purchases) ? state.purchases : []
+  const suppliersList = Array.isArray(state?.suppliers) ? state.suppliers : []
+  const supplierNameById = new Map(suppliersList.map((s) => [s.id, s.name]))
+
+  const matched = []
+  purchases.forEach((p, index) => {
+    if (!p || p.variantId !== variantId) return
+    const qty = Number(p.qty)
+    const cost = Number(p.cost)
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(cost) || cost < 0) return
+    matched.push({ p, index, qty, cost })
+  })
+
+  if (matched.length === 0) {
+    return {
+      hasHistory: false,
+      avgCost: null,
+      lastCost: null,
+      lastDate: '',
+      totalUnits: 0,
+      supplierCount: 0,
+      suppliers: [],
+    }
+  }
+
+  let totalUnits = 0
+  let totalValue = 0
+  const bySupplier = new Map()
+
+  const sortedDesc = matched
+    .slice()
+    .sort((a, b) => String(b.p.date || '').localeCompare(String(a.p.date || '')) || b.index - a.index)
+
+  for (const entry of sortedDesc) {
+    totalUnits += entry.qty
+    totalValue += entry.cost * entry.qty
+    const sid = entry.p.supplierId || '__unknown__'
+    let group = bySupplier.get(sid)
+    if (!group) {
+      group = {
+        supplierId: entry.p.supplierId || '',
+        supplierName: supplierNameById.get(entry.p.supplierId) || 'Unknown supplier',
+        totalUnits: 0,
+        totalValue: 0,
+        lastCost: entry.cost,
+        lastDate: entry.p.date || '',
+        minCost: entry.cost,
+        maxCost: entry.cost,
+        purchaseCount: 0,
+      }
+      bySupplier.set(sid, group)
+    }
+    group.totalUnits += entry.qty
+    group.totalValue += entry.cost * entry.qty
+    group.minCost = Math.min(group.minCost, entry.cost)
+    group.maxCost = Math.max(group.maxCost, entry.cost)
+    group.purchaseCount += 1
+  }
+
+  const suppliers = Array.from(bySupplier.values()).map((g) => ({
+    supplierId: g.supplierId,
+    supplierName: g.supplierName,
+    totalUnits: g.totalUnits,
+    avgCost: Math.round((g.totalValue / g.totalUnits) * 100) / 100,
+    lastCost: Math.round(g.lastCost * 100) / 100,
+    lastDate: g.lastDate,
+    minCost: Math.round(g.minCost * 100) / 100,
+    maxCost: Math.round(g.maxCost * 100) / 100,
+    purchaseCount: g.purchaseCount,
+  }))
+
+  return {
+    hasHistory: true,
+    avgCost: Math.round((totalValue / totalUnits) * 100) / 100,
+    lastCost: Math.round(sortedDesc[0].cost * 100) / 100,
+    lastDate: sortedDesc[0].p.date || '',
+    totalUnits,
+    supplierCount: suppliers.length,
+    suppliers,
+  }
+}
+
+/**
+ * Estimate remaining stock per supplier for a variant by first deducting sales
+ * explicitly tagged with costBasisSupplierId, then allocating untagged sales
+ * oldest-first (FIFO), and reconciling cleanly with variant.stock.
+ */
+export function variantSupplierStockBreakdown(state, variantId) {
+  const variant = (Array.isArray(state?.variants) ? state.variants : []).find(
+    (v) => v.id === variantId
+  )
+  const shelfStock = Math.max(0, Number(variant?.stock) || 0)
+  const minStock = Math.max(0, Number(variant?.minStock) || 0)
+  const purchases = Array.isArray(state?.purchases) ? state.purchases : []
+  const sales = Array.isArray(state?.sales) ? state.sales : []
+  const suppliersList = Array.isArray(state?.suppliers) ? state.suppliers : []
+  const supplierNameById = new Map(suppliersList.map((s) => [s.id, s.name]))
+
+  const lots = []
+  const supplierMeta = new Map()
+
+  purchases.forEach((p, index) => {
+    if (!p || p.variantId !== variantId) return
+    const qty = Math.max(0, Number(p.qty) || 0)
+    const cost = Number(p.cost)
+    if (qty <= 0 || !Number.isFinite(cost) || cost < 0) return
+    const supplierId = p.supplierId || ''
+    lots.push({
+      supplierId,
+      date: p.date || '',
+      index,
+      cost,
+      qty,
+      remaining: qty,
+    })
+  })
+
+  if (lots.length === 0) {
+    return {
+      hasPurchases: false,
+      shelfStock,
+      openingStockUnits: shelfStock,
+      outOfStockSupplierCount: 0,
+      suppliers: [],
+    }
+  }
+
+  // Sort oldest-first for FIFO allocation
+  lots.sort(
+    (a, b) => String(a.date).localeCompare(String(b.date)) || a.index - b.index
+  )
+
+  for (const lot of lots) {
+    const key = lot.supplierId || '__unknown__'
+    let meta = supplierMeta.get(key)
+    if (!meta) {
+      meta = {
+        supplierId: lot.supplierId,
+        supplierName: supplierNameById.get(lot.supplierId) || 'Unknown supplier',
+        purchasedUnits: 0,
+        soldUnits: 0,
+        totalValue: 0,
+        lastCost: lot.cost,
+        lastDate: lot.date,
+        lastIndex: lot.index,
+      }
+      supplierMeta.set(key, meta)
+    }
+    meta.purchasedUnits += lot.qty
+    meta.totalValue += lot.cost * lot.qty
+    if (
+      String(lot.date).localeCompare(String(meta.lastDate)) > 0 ||
+      (lot.date === meta.lastDate && lot.index >= meta.lastIndex)
+    ) {
+      meta.lastCost = lot.cost
+      meta.lastDate = lot.date
+      meta.lastIndex = lot.index
+    }
+  }
+
+  const taggedSales = []
+  const untaggedSales = []
+  sales.forEach((s, index) => {
+    if (!s || s.variantId !== variantId) return
+    const qty = Math.max(0, Number(s.qty) || 0)
+    if (qty <= 0) return
+    if (s.costBasisSupplierId) {
+      taggedSales.push({ supplierId: s.costBasisSupplierId, qty, date: s.date || '', index })
+    } else {
+      untaggedSales.push({ qty, date: s.date || '', index })
+    }
+  })
+
+  // Step 1: Deduct explicitly tagged sales from that supplier's oldest lots first
+  let overflowTagged = 0
+  for (const ts of taggedSales) {
+    let need = ts.qty
+    for (const lot of lots) {
+      if (need <= 0) break
+      if (lot.supplierId !== ts.supplierId || lot.remaining <= 0) continue
+      const take = Math.min(lot.remaining, need)
+      lot.remaining -= take
+      need -= take
+      const meta = supplierMeta.get(lot.supplierId || '__unknown__')
+      if (meta) meta.soldUnits += take
+    }
+    if (need > 0) overflowTagged += need
+  }
+
+  // Step 2: Deduct untagged sales (and any tagged overflow) oldest-first (FIFO)
+  let remainingUntagged =
+    untaggedSales.reduce((sum, s) => sum + s.qty, 0) + overflowTagged
+  for (const lot of lots) {
+    if (remainingUntagged <= 0) break
+    if (lot.remaining <= 0) continue
+    const take = Math.min(lot.remaining, remainingUntagged)
+    lot.remaining -= take
+    remainingUntagged -= take
+    const meta = supplierMeta.get(lot.supplierId || '__unknown__')
+    if (meta) meta.soldUnits += take
+  }
+
+  // Step 3: Reconcile cleanly against actual shelfStock
+  const totalLotRemaining = lots.reduce((sum, l) => sum + l.remaining, 0)
+  if (shelfStock === 0) {
+    for (const lot of lots) lot.remaining = 0
+  } else if (totalLotRemaining > shelfStock) {
+    let excess = totalLotRemaining - shelfStock
+    for (const lot of lots) {
+      if (excess <= 0) break
+      if (lot.remaining <= 0) continue
+      const trim = Math.min(lot.remaining, excess)
+      lot.remaining -= trim
+      excess -= trim
+    }
+  }
+
+  const remainingByKey = new Map()
+  let totalAttributedRemaining = 0
+  for (const lot of lots) {
+    const key = lot.supplierId || '__unknown__'
+    remainingByKey.set(key, (remainingByKey.get(key) || 0) + lot.remaining)
+    totalAttributedRemaining += lot.remaining
+  }
+
+  const suppliers = Array.from(supplierMeta.entries())
+    .map(([key, meta]) => {
+      const remainingUnits = remainingByKey.get(key) || 0
+      const status =
+        remainingUnits <= 0
+          ? 'danger'
+          : minStock > 0 && remainingUnits <= minStock
+            ? 'warn'
+            : 'good'
+      return {
+        supplierId: meta.supplierId,
+        supplierName: meta.supplierName,
+        purchasedUnits: meta.purchasedUnits,
+        soldUnits: meta.soldUnits,
+        remainingUnits,
+        lastCost: Math.round(meta.lastCost * 100) / 100,
+        avgCost: Math.round((meta.totalValue / meta.purchasedUnits) * 100) / 100,
+        lastDate: meta.lastDate,
+        lastIndex: meta.lastIndex,
+        status,
+      }
+    })
+    .sort(
+      (a, b) =>
+        String(b.lastDate).localeCompare(String(a.lastDate)) ||
+        b.lastIndex - a.lastIndex
+    )
+    .map(({ lastIndex, ...rest }) => rest)
+
+  const outOfStockSupplierCount = suppliers.filter(
+    (s) => s.remainingUnits <= 0
+  ).length
+
+  return {
+    hasPurchases: true,
+    shelfStock,
+    openingStockUnits: Math.max(0, shelfStock - totalAttributedRemaining),
+    outOfStockSupplierCount,
+    suppliers,
+  }
+}
+
 export function normalizeScanCode(raw) {
   return String(raw || '').trim()
 }

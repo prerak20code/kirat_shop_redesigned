@@ -6,6 +6,8 @@ import {
   findVariantsByCode,
   matchVariantsByCode,
   searchVariantsByPartNumber,
+  variantPurchaseCostInfo,
+  variantSupplierStockBreakdown,
 } from './calculations.js'
 
 const sampleState = {
@@ -231,4 +233,96 @@ test('searchVariantsByPartNumber falls back to scanned barcode/QR value when par
     { includeBarcodeFallback: false }
   )
   assert.equal(scopedHits.length, 0)
+})
+
+test('variantPurchaseCostInfo calculates weighted avg cost and per-supplier breakdown', () => {
+  const state = {
+    suppliers: [
+      { id: 's1', name: 'Metro Auto' },
+      { id: 's2', name: 'Apex Spares' },
+    ],
+    purchases: [
+      { id: 'p1', supplierId: 's1', variantId: 'v1', cost: 400, qty: 10, date: '2026-11-01' },
+      { id: 'p2', supplierId: 's2', variantId: 'v1', cost: 500, qty: 5, date: '2026-12-01' },
+      { id: 'p3', supplierId: 's1', variantId: 'v1', cost: 450, qty: 5, date: '2026-12-10' },
+    ],
+  }
+
+  // No history returns safe empty structure
+  const emptyInfo = variantPurchaseCostInfo(state, 'missing')
+  assert.equal(emptyInfo.hasHistory, false)
+  assert.equal(emptyInfo.avgCost, null)
+  assert.equal(emptyInfo.supplierCount, 0)
+
+  // Weighted avg: (10*400 + 5*500 + 5*450) / 20 = 8750 / 20 = 437.5
+  const info = variantPurchaseCostInfo(state, 'v1')
+  assert.equal(info.hasHistory, true)
+  assert.equal(info.totalUnits, 20)
+  assert.equal(info.avgCost, 437.5)
+  assert.equal(info.lastCost, 450)
+  assert.equal(info.supplierCount, 2)
+  // Sorted most recent purchase first: Metro Auto (2026-12-10), then Apex Spares (2026-12-01)
+  assert.equal(info.suppliers[0].supplierName, 'Metro Auto')
+  assert.equal(info.suppliers[0].lastCost, 450)
+  assert.equal(info.suppliers[0].avgCost, 416.67)
+  assert.equal(info.suppliers[0].totalUnits, 15)
+  assert.equal(info.suppliers[1].supplierName, 'Apex Spares')
+  assert.equal(info.suppliers[1].lastCost, 500)
+  assert.equal(info.suppliers[1].totalUnits, 5)
+})
+
+test('variantSupplierStockBreakdown tracks remaining stock per supplier with tagged sales and FIFO fallback', () => {
+  const state = {
+    variants: [{ id: 'v1', stock: 3, minStock: 1 }],
+    suppliers: [
+      { id: 's1', name: 'Metro Auto' },
+      { id: 's2', name: 'Apex Spares' },
+    ],
+    purchases: [
+      { id: 'p1', supplierId: 's1', variantId: 'v1', cost: 400, qty: 5, date: '2026-12-01' },
+      { id: 'p2', supplierId: 's2', variantId: 'v1', cost: 450, qty: 3, date: '2026-12-05' },
+    ],
+    sales: [
+      // Explicitly tagged sale from Apex Spares (2 of 3 sold -> 1 left)
+      { id: 'sale1', variantId: 'v1', qty: 2, price: 600, date: '2026-12-08', costBasisSupplierId: 's2' },
+      // Untagged sale deducts oldest first (Metro Auto: 5 - 3 = 2 left)
+      { id: 'sale2', variantId: 'v1', qty: 3, price: 600, date: '2026-12-10' },
+    ],
+  }
+
+  const bd = variantSupplierStockBreakdown(state, 'v1')
+  assert.equal(bd.hasPurchases, true)
+  assert.equal(bd.shelfStock, 3)
+  assert.equal(bd.openingStockUnits, 0)
+  assert.equal(bd.outOfStockSupplierCount, 0)
+
+  const apex = bd.suppliers.find((s) => s.supplierId === 's2')
+  const metro = bd.suppliers.find((s) => s.supplierId === 's1')
+  assert.equal(apex.remainingUnits, 1)
+  assert.equal(apex.status, 'warn') // <= minStock (1)
+  assert.equal(metro.remainingUnits, 2)
+  assert.equal(metro.status, 'good')
+
+  // Selling 2 more tagged to Metro drops Metro to 0 (out of stock!) while Apex stays 1
+  const state2 = {
+    ...state,
+    variants: [{ id: 'v1', stock: 1, minStock: 1 }],
+    sales: [
+      ...state.sales,
+      { id: 'sale3', variantId: 'v1', qty: 2, price: 600, date: '2026-12-12', costBasisSupplierId: 's1' },
+    ],
+  }
+  const bd2 = variantSupplierStockBreakdown(state2, 'v1')
+  assert.equal(bd2.outOfStockSupplierCount, 1)
+  assert.equal(bd2.suppliers.find((s) => s.supplierId === 's1').remainingUnits, 0)
+  assert.equal(bd2.suppliers.find((s) => s.supplierId === 's1').status, 'danger')
+  assert.equal(bd2.suppliers.find((s) => s.supplierId === 's2').remainingUnits, 1)
+
+  // Manual opening stock above purchases is preserved as openingStockUnits
+  const stateOpening = {
+    ...state,
+    variants: [{ id: 'v1', stock: 6, minStock: 1 }],
+  }
+  const bdOpening = variantSupplierStockBreakdown(stateOpening, 'v1')
+  assert.equal(bdOpening.openingStockUnits, 3)
 })

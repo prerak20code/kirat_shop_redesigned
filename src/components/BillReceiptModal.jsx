@@ -1,5 +1,4 @@
 import { money } from '../lib/format'
-import { variantLabel } from '../lib/calculations'
 
 export default function BillReceiptModal({ open, bill, data, onClose }) {
   if (!open || !bill) return null
@@ -8,12 +7,18 @@ export default function BillReceiptModal({ open, bill, data, onClose }) {
   const items = bill.items || []
   const totalUnits =
     bill.totalUnits ?? items.reduce((sum, item) => sum + (Number(item.qty) || 0), 0)
-  const totalAmount =
-    bill.totalAmount ??
+  const subtotalAmount =
+    bill.subtotalAmount ??
     items.reduce(
       (sum, item) => sum + (Number(item.qty) || 0) * (Number(item.price) || 0),
       0
     )
+  const itemDiscountTotal = Number(bill.itemDiscountTotal) || 0
+  const billDiscountAmount = Number(bill.billDiscountAmount) || 0
+  const totalDiscountAmount =
+    Number(bill.totalDiscountAmount) || itemDiscountTotal + billDiscountAmount
+  const totalAmount =
+    bill.totalAmount ?? Math.max(0, subtotalAmount - totalDiscountAmount)
 
   return (
     <div
@@ -67,8 +72,7 @@ export default function BillReceiptModal({ open, bill, data, onClose }) {
             <thead>
               <tr>
                 <th>#</th>
-                <th>Part &amp; Vehicle Fit</th>
-                <th>Part No.</th>
+                <th>Item</th>
                 <th className="num">Rate</th>
                 <th className="num">Qty</th>
                 <th className="num">Amount</th>
@@ -77,16 +81,35 @@ export default function BillReceiptModal({ open, bill, data, onClose }) {
             <tbody>
               {items.map((item, idx) => {
                 const v = data.variants.find((x) => x.id === item.variantId)
-                const lineTotal = (Number(item.qty) || 0) * (Number(item.price) || 0)
+                const product = v
+                  ? data.products.find((p) => p.id === v.productId)
+                  : null
+                const itemName = product ? product.name : 'Part'
+                const vehicleModel = v?.vehicle ? v.vehicle.trim() : ''
+                const grossLine = (Number(item.qty) || 0) * (Number(item.price) || 0)
+                const discAmt = Number(item.discountAmount) || 0
+                const lineTotal =
+                  item.netAmount !== undefined
+                    ? Number(item.netAmount)
+                    : Math.max(0, grossLine - discAmt)
                 return (
                   <tr key={`${item.variantId}-${idx}`}>
                     <td className="mono">{idx + 1}</td>
                     <td>
-                      <div className="tname">{v ? variantLabel(data, v) : 'Part'}</div>
-                      {v?.barcode && <div className="tsub mono">{v.barcode}</div>}
+                      <div className="tname">{itemName}</div>
+                      {vehicleModel && <div className="tsub">{vehicleModel}</div>}
                     </td>
-                    <td className="mono">{v?.partNo || '—'}</td>
-                    <td className="num">{money(item.price)}</td>
+                    <td className="num">
+                      {money(item.price)}
+                      {discAmt > 0 && (
+                        <div className="receipt-line-disc mono">
+                          −{money(discAmt)}
+                          {item.discountType === 'percent' && item.discountValue > 0
+                            ? ` (${item.discountValue}%)`
+                            : ''}
+                        </div>
+                      )}
+                    </td>
                     <td className="num">{item.qty}</td>
                     <td className="num">
                       <strong>{money(lineTotal)}</strong>
@@ -106,6 +129,31 @@ export default function BillReceiptModal({ open, bill, data, onClose }) {
               <span>Total units</span>
               <strong>{totalUnits}</strong>
             </div>
+            {totalDiscountAmount > 0 && (
+              <>
+                <div>
+                  <span>Subtotal</span>
+                  <strong>{money(subtotalAmount)}</strong>
+                </div>
+                {itemDiscountTotal > 0 && (
+                  <div className="receipt-disc-box">
+                    <span>Item discount</span>
+                    <strong>−{money(itemDiscountTotal)}</strong>
+                  </div>
+                )}
+                {billDiscountAmount > 0 && (
+                  <div className="receipt-disc-box">
+                    <span>
+                      Bill discount
+                      {bill.billDiscountType === 'percent' && bill.billDiscountValue > 0
+                        ? ` (${bill.billDiscountValue}%)`
+                        : ''}
+                    </span>
+                    <strong>−{money(billDiscountAmount)}</strong>
+                  </div>
+                )}
+              </>
+            )}
             <div className="receipt-grand">
               <span>Grand Total</span>
               <strong>{money(totalAmount)}</strong>

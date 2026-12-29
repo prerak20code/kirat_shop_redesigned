@@ -103,7 +103,14 @@ export default function TransactionDetailModal({
                       <td>{item.vehicle || '—'}</td>
                       <td className="mono">{item.partNo || '—'}</td>
                       <td className="num">{item.qty}</td>
-                      <td className="num">{money(item.unitPrice)}</td>
+                      <td className="num">
+                        {money(item.unitPrice)}
+                        {item.discountAmount > 0 && (
+                          <div className="receipt-line-disc mono">
+                            −{money(item.discountAmount)}
+                          </div>
+                        )}
+                      </td>
                       <td className="num">
                         <strong>{money(item.lineTotal)}</strong>
                       </td>
@@ -112,6 +119,18 @@ export default function TransactionDetailModal({
                 </tbody>
               </table>
             </div>
+            {isBuyer && (entry.totalDiscountAmount || 0) > 0 && (
+              <div className="ledger-discount-note">
+                Subtotal <strong>{money(entry.subtotalAmount)}</strong>
+                {entry.itemDiscountTotal > 0
+                  ? ` · Item disc. −${money(entry.itemDiscountTotal)}`
+                  : ''}
+                {entry.billDiscountAmount > 0
+                  ? ` · Bill disc. −${money(entry.billDiscountAmount)}`
+                  : ''}
+                {' · '}Final <strong>{money(entry.totalAmount)}</strong>
+              </div>
+            )}
           </section>
 
           <section className="ledger-section">
