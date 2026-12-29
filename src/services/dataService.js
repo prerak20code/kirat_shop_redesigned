@@ -9,6 +9,8 @@
 // calls through this module rather than touching localStorage directly,
 // so the rest of the codebase won't need to change.
 
+import { TRACKING_STATUS, getOpeningPaidAmount } from '../lib/ledger.js'
+
 const STORAGE_KEY = 'parts-ledger-data'
 
 export const emptyState = {
@@ -19,6 +21,38 @@ export const emptyState = {
   purchases: [],
   sales: [],
   bills: [],
+  payments: [],
+}
+
+function normalizeTransactionRecord(record) {
+  if (!record || typeof record !== 'object') return record
+  const paymentTrackingStatus =
+    record.paymentTrackingStatus === TRACKING_STATUS.TRACKED
+      ? TRACKING_STATUS.TRACKED
+      : TRACKING_STATUS.UNTRACKED
+  const openingPaidAmount = getOpeningPaidAmount(record)
+  return {
+    ...record,
+    paymentTrackingStatus,
+    openingPaidAmount,
+  }
+}
+
+export function normalizeState(parsed) {
+  const safe = parsed && typeof parsed === 'object' ? parsed : {}
+  const toArray = (val) => (Array.isArray(val) ? val : [])
+  return {
+    ...emptyState,
+    ...safe,
+    products: toArray(safe.products),
+    variants: toArray(safe.variants),
+    suppliers: toArray(safe.suppliers),
+    buyers: toArray(safe.buyers),
+    purchases: toArray(safe.purchases).map(normalizeTransactionRecord),
+    sales: toArray(safe.sales).map(normalizeTransactionRecord),
+    bills: toArray(safe.bills).map(normalizeTransactionRecord),
+    payments: toArray(safe.payments).filter((p) => p && typeof p === 'object'),
+  }
 }
 
 // Returns a Promise so callers already treat this as async — this keeps
@@ -26,12 +60,12 @@ export const emptyState = {
 export async function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return { ...emptyState }
+    if (!raw) return normalizeState(emptyState)
     const parsed = JSON.parse(raw)
-    return { ...emptyState, ...parsed }
+    return normalizeState(parsed)
   } catch (err) {
     console.error('dataService.loadState failed', err)
-    return { ...emptyState }
+    return normalizeState(emptyState)
   }
 }
 

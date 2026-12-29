@@ -1,11 +1,34 @@
 import { useState } from 'react'
 import { RegMark } from '../components/Bits'
+import PartyLedgerView from '../components/PartyLedgerView'
 import { buyerAvgPrice } from '../lib/calculations'
+import { canRemoveBuyer } from '../lib/ledger'
 import { money } from '../lib/format'
 
 export default function BuyersPage({ data, actions }) {
   const [name, setName] = useState('')
   const [contact, setContact] = useState('')
+  const [selectedBuyerId, setSelectedBuyerId] = useState(null)
+  const [notice, setNotice] = useState(null)
+
+  const selectedBuyer = selectedBuyerId
+    ? data.buyers.find((b) => b.id === selectedBuyerId) || null
+    : null
+
+  if (selectedBuyer) {
+    return (
+      <PartyLedgerView
+        partyType="buyer"
+        party={selectedBuyer}
+        data={data}
+        actions={actions}
+        onBack={() => {
+          setSelectedBuyerId(null)
+          setNotice(null)
+        }}
+      />
+    )
+  }
 
   function submit(e) {
     e.preventDefault()
@@ -13,6 +36,22 @@ export default function BuyersPage({ data, actions }) {
     actions.addBuyer(name, contact)
     setName('')
     setContact('')
+    setNotice(null)
+  }
+
+  function handleRemoveBuyer(buyer) {
+    const check = canRemoveBuyer(data, buyer.id)
+    if (!check.allowed) {
+      setNotice({ tone: 'warn', text: check.reason })
+      return
+    }
+    if (!confirm(`Remove buyer "${buyer.name}"?`)) return
+    const res = actions.removeBuyer(buyer.id)
+    if (res && res.ok === false) {
+      setNotice({ tone: 'warn', text: res.error })
+    } else {
+      setNotice({ tone: 'ok', text: `Removed buyer "${buyer.name}".` })
+    }
   }
 
   return (
@@ -22,10 +61,18 @@ export default function BuyersPage({ data, actions }) {
       <div className="page-head">
         <div>
           <h2 className="title">Buyers</h2>
-          <div className="desc">Keep customer details and a quick reference to sale history in one place.</div>
+          <div className="desc">
+            Keep customer details, sale history, and buyer khata balances in one place.
+          </div>
         </div>
         <div className="sheet-tag">DIRECTORY / {data.buyers.length} BUYERS</div>
       </div>
+
+      {notice && (
+        <div className={`hint ${notice.tone === 'warn' ? 'danger-hint' : ''}`}>
+          {notice.text}
+        </div>
+      )}
 
       <div className="grid2">
         <div className="card">
@@ -46,7 +93,13 @@ export default function BuyersPage({ data, actions }) {
             <div className="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Name</th><th>Contact</th><th className="num">Bought</th><th className="num">Weighted avg. price</th><th></th></tr>
+                  <tr>
+                    <th>Name</th>
+                    <th>Contact</th>
+                    <th className="num">Bought</th>
+                    <th className="num">Weighted avg. price</th>
+                    <th></th>
+                  </tr>
                 </thead>
                 <tbody>
                   {data.buyers.length === 0 && (
@@ -57,17 +110,41 @@ export default function BuyersPage({ data, actions }) {
                     const avg = buyerAvgPrice(data, b.id)
                     return (
                       <tr key={b.id}>
-                        <td className="tname">{b.name}</td>
+                        <td className="tname">
+                          <button
+                            type="button"
+                            className="tname-link"
+                            onClick={() => {
+                              setNotice(null)
+                              setSelectedBuyerId(b.id)
+                            }}
+                          >
+                            {b.name}
+                          </button>
+                        </td>
                         <td>{b.contact || '—'}</td>
                         <td className="num">{list.length}</td>
                         <td className="num">{avg !== null ? money(avg) : '—'}</td>
                         <td>
-                          <button
-                            className="ghost"
-                            onClick={() => confirm('Remove this buyer?') && actions.removeBuyer(b.id)}
-                          >
-                            Remove
-                          </button>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="ghost ghost-action"
+                              onClick={() => {
+                                setNotice(null)
+                                setSelectedBuyerId(b.id)
+                              }}
+                            >
+                              View Ledger
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() => handleRemoveBuyer(b)}
+                            >
+                              Remove
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     )

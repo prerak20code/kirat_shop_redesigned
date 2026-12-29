@@ -10,6 +10,7 @@ import {
   variantLabel,
 } from '../lib/calculations'
 import { money, todayStr } from '../lib/format'
+import { PAYMENT_METHODS, canUndoTransaction, roundMoney } from '../lib/ledger'
 import { normalizeManualScan } from '../services/scannerAdapter'
 
 export default function StockInPage({ data, actions }) {
@@ -18,6 +19,9 @@ export default function StockInPage({ data, actions }) {
   const [cost, setCost] = useState('')
   const [qty, setQty] = useState('1')
   const [date, setDate] = useState(todayStr())
+  const [paidNow, setPaidNow] = useState('0')
+  const [paidFull, setPaidFull] = useState(false)
+  const [paymentMethod, setPaymentMethod] = useState('Cash')
 
   const [scanInput, setScanInput] = useState('')
   const [scannerOpen, setScannerOpen] = useState(false)
@@ -25,8 +29,19 @@ export default function StockInPage({ data, actions }) {
   const [identifyContext, setIdentifyContext] = useState(null)
   const [scanFeedback, setScanFeedback] = useState(null)
   const [formError, setFormError] = useState('')
+  const [historyNotice, setHistoryNotice] = useState('')
 
   const selectedVariant = data.variants.find((v) => v.id === variantId)
+  const purchaseTotal = roundMoney(
+    Math.max(0, Number.parseFloat(cost) || 0) *
+      Math.max(0, Number.parseInt(qty, 10) || 0)
+  )
+  const effectivePaidNow = paidFull
+    ? purchaseTotal
+    : paidNow === ''
+      ? 0
+      : parseFloat(paidNow)
+  const showPaymentMethod = Number.isFinite(effectivePaidNow) && effectivePaidNow > 0
 
   const hint = useMemo(() => {
     if (!variantId || !supplierId) return null
@@ -135,20 +150,60 @@ export default function StockInPage({ data, actions }) {
       setFormError('Enter a valid cost per piece and quantity.')
       return
     }
-    actions.recordPurchase({
+    const paidNowNum = effectivePaidNow
+    if (!Number.isFinite(paidNowNum) || paidNowNum < 0) {
+      setFormError('Amount paid now cannot be negative.')
+      return
+    }
+    if (roundMoney(paidNowNum) > purchaseTotal + 0.005) {
+      setFormError('Amount paid now cannot exceed the purchase total.')
+      return
+    }
+
+    const res = actions.recordPurchase({
       supplierId,
       variantId,
       cost: costNum,
       qty: qtyNum,
       date,
+      initialPayment:
+        roundMoney(paidNowNum) > 0
+          ? { amount: roundMoney(paidNowNum), method: paymentMethod, date }
+          : null,
     })
+    if (res && res.ok === false) {
+      setFormError(res.error || 'Could not record purchase.')
+      return
+    }
+    const payNote =
+      roundMoney(paidNowNum) > 0
+        ? ` Recorded ${money(roundMoney(paidNowNum))} paid via ${paymentMethod}.`
+        : ''
     setScanFeedback({
       tone: 'ok',
-      text: `Added ${qtyNum} unit(s) of ${selectedVariant ? variantLabel(data, selectedVariant) : 'part'} to stock.`,
+      text: `Added ${qtyNum} unit(s) of ${selectedVariant ? variantLabel(data, selectedVariant) : 'part'} to stock.${payNote}`,
     })
     setCost('')
     setQty('1')
+    setPaidNow('0')
+    setPaidFull(false)
+    setPaymentMethod('Cash')
     setVariantId('')
+    setHistoryNotice('')
+  }
+
+  function handleUndoPurchase(purchaseId) {
+    setHistoryNotice('')
+    const check = canUndoTransaction(data, 'purchase', purchaseId)
+    if (!check.allowed) {
+      setHistoryNotice(check.reason)
+      return
+    }
+    if (!confirm('Undo this purchase? Stock will be reduced back.')) return
+    const res = actions.undoPurchase(purchaseId)
+    if (res && res.ok === false) {
+      setHistoryNotice(res.error)
+    }
   }
 
   return (
@@ -383,6 +438,64 @@ export default function StockInPage({ data, actions }) {
                 </strong>
               </div>
 
+              <div className="initial-payment-box">
+                <label className="initial-payment-check">
+                  <input
+                    type="checkbox"
+                    checked={paidFull}
+                    onChange={(e) => {
+                      const next = e.target.checked
+                      setPaidFull(next)
+                      if (!next) setPaidNow('0')
+                      setFormError('')
+                    }}
+                  />
+                  <span>
+                    Paid in full
+                    {purchaseTotal > 0 ? ` (${money(purchaseTotal)})` : ''}
+                  </span>
+                </label>
+                <div className={showPaymentMethod ? 'row' : ''}>
+                  <div>
+                    <label htmlFor="inPaidNow">Amount paid now (₹, optional)</label>
+                    <input
+                      id="inPaidNow"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={paidFull ? String(purchaseTotal) : paidNow}
+                      onChange={(e) => {
+                        setPaidFull(false)
+                        setPaidNow(e.target.value)
+                        setFormError('')
+                      }}
+                      placeholder="0.00"
+                    />
+                  </div>
+                  {showPaymentMethod && (
+                    <div>
+                      <label htmlFor="inPayMethod">Payment method</label>
+                      <select
+                        id="inPayMethod"
+                        value={paymentMethod}
+                        onChange={(e) => setPaymentMethod(e.target.value)}
+                      >
+                        {PAYMENT_METHODS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+                <div className="initial-payment-note">
+                  {paidFull && purchaseTotal > 0
+                    ? `Full amount (${money(purchaseTotal)}) will be recorded as paid via ${paymentMethod} in the supplier ledger.`
+                    : 'Leave at ₹0 to record this purchase as unpaid in the supplier ledger.'}
+                </div>
+              </div>
+
               <button className="primary" type="submit">
                 Add to stock <span aria-hidden="true">↗</span>
               </button>
@@ -395,6 +508,7 @@ export default function StockInPage({ data, actions }) {
             <h2>
               Purchase history <span className="count">({data.purchases.length})</span>
             </h2>
+            {historyNotice && <div className="hint danger-hint">{historyNotice}</div>}
             <div className="table-wrap">
               <table>
                 <thead>
@@ -433,11 +547,7 @@ export default function StockInPage({ data, actions }) {
                             <button
                               type="button"
                               className="ghost"
-                              onClick={() =>
-                                confirm(
-                                  'Undo this purchase? Stock will be reduced back.'
-                                ) && actions.undoPurchase(p.id)
-                              }
+                              onClick={() => handleUndoPurchase(p.id)}
                             >
                               Undo
                             </button>

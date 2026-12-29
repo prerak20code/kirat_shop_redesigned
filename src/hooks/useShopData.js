@@ -2,11 +2,44 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { loadState, saveState, emptyState } from '../services/dataService'
 import { uid } from '../lib/ids'
 import { todayStr } from '../lib/format'
+import {
+  TRACKING_STATUS,
+  applyInitializeLegacyTracking,
+  applyRecordBill,
+  applyRecordPayment,
+  applyRecordPurchase,
+  applyRemoveBuyer,
+  applyRemoveSupplier,
+  applyUndoBill,
+  applyUndoPurchase,
+  applyUndoSale,
+  getTransactionBalance,
+  getTransactionPayments,
+} from '../lib/ledger'
 
 // One hook, one source of truth. Every page reads `data` and calls one of
 // the action functions below to change it — nothing mutates state directly.
+// Generates IDs during synchronous preview and replays the exact same IDs
+// inside the functional state updater so returned records match stored state.
+function createIdBatch() {
+  const ids = []
+  return {
+    capture: () => {
+      const id = uid()
+      ids.push(id)
+      return id
+    },
+    makeReplayer: () => {
+      let i = 0
+      return () => (i < ids.length ? ids[i++] : uid())
+    },
+  }
+}
+
 export function useShopData() {
   const [data, setData] = useState(emptyState)
+  const dataRef = useRef(data)
+  dataRef.current = data
   const [saveStatus, setSaveStatus] = useState('loading') // loading | ready | saving | saved | err
   const saveTimer = useRef(null)
   const loaded = useRef(false)
@@ -16,6 +49,7 @@ export function useShopData() {
     loadState()
       .then((s) => {
         if (cancelled) return
+        dataRef.current = s
         setData(s)
         loaded.current = true
         setSaveStatus('ready')
@@ -142,7 +176,13 @@ export function useShopData() {
   }, [])
 
   const removeSupplier = useCallback((supplierId) => {
-    setData((d) => ({ ...d, suppliers: d.suppliers.filter((s) => s.id !== supplierId) }))
+    const check = applyRemoveSupplier(dataRef.current, supplierId)
+    if (!check.ok) return { ok: false, error: check.error }
+    setData((d) => {
+      const res = applyRemoveSupplier(d, supplierId)
+      return res.ok ? res.state : d
+    })
+    return { ok: true }
   }, [])
 
   const addBuyer = useCallback((name, contact) => {
@@ -156,20 +196,36 @@ export function useShopData() {
   }, [])
 
   const removeBuyer = useCallback((buyerId) => {
-    setData((d) => ({ ...d, buyers: d.buyers.filter((b) => b.id !== buyerId) }))
+    const check = applyRemoveBuyer(dataRef.current, buyerId)
+    if (!check.ok) return { ok: false, error: check.error }
+    setData((d) => {
+      const res = applyRemoveBuyer(d, buyerId)
+      return res.ok ? res.state : d
+    })
+    return { ok: true }
   }, [])
 
-  const recordPurchase = useCallback(({ supplierId, variantId, cost, qty, date }) => {
-    if (!supplierId || !variantId) return
-    setData((d) => ({
-      ...d,
-      purchases: [
-        ...d.purchases,
-        { id: uid(), supplierId, variantId, cost, qty, date: date || todayStr() },
-      ],
-      variants: d.variants.map((v) => (v.id === variantId ? { ...v, stock: v.stock + qty } : v)),
-    }))
-  }, [])
+  const recordPurchase = useCallback(
+    ({ supplierId, variantId, cost, qty, date, initialPayment = null }) => {
+      const payload = {
+        supplierId,
+        variantId,
+        cost,
+        qty,
+        date: date || todayStr(),
+        initialPayment,
+      }
+      const idBatch = createIdBatch()
+      const preview = applyRecordPurchase(dataRef.current, payload, idBatch.capture)
+      if (!preview.ok) return preview
+      setData((d) => {
+        const res = applyRecordPurchase(d, payload, idBatch.makeReplayer())
+        return res.ok ? res.state : d
+      })
+      return { ok: true, purchase: preview.purchase, payment: preview.payment }
+    },
+    []
+  )
 
   const recordPurchasesBatch = useCallback(({ supplierId, date, items }) => {
     if (!supplierId || !Array.isArray(items) || items.length === 0) return
@@ -188,6 +244,8 @@ export function useShopData() {
           cost: item.cost,
           qty: item.qty,
           date: purchaseDate,
+          paymentTrackingStatus: TRACKING_STATUS.TRACKED,
+          openingPaidAmount: 0,
         }
       })
       return {
@@ -203,144 +261,96 @@ export function useShopData() {
   }, [])
 
   const undoPurchase = useCallback((purchaseId) => {
+    const check = applyUndoPurchase(dataRef.current, purchaseId)
+    if (!check.ok) return { ok: false, error: check.error }
     setData((d) => {
-      const p = d.purchases.find((x) => x.id === purchaseId)
-      if (!p) return d
-      return {
-        ...d,
-        purchases: d.purchases.filter((x) => x.id !== purchaseId),
-        variants: d.variants.map((v) =>
-          v.id === p.variantId ? { ...v, stock: v.stock - p.qty } : v
-        ),
-      }
+      const res = applyUndoPurchase(d, purchaseId)
+      return res.ok ? res.state : d
     })
+    return { ok: true }
   }, [])
 
   const recordSale = useCallback(({ buyerId, variantId, price, qty, date }) => {
     if (!buyerId || !variantId) return
     setData((d) => ({
       ...d,
-      sales: [...d.sales, { id: uid(), buyerId, variantId, price, qty, date: date || todayStr() }],
+      sales: [
+        ...d.sales,
+        {
+          id: uid(),
+          buyerId,
+          variantId,
+          price,
+          qty,
+          date: date || todayStr(),
+          paymentTrackingStatus: TRACKING_STATUS.TRACKED,
+          openingPaidAmount: 0,
+        },
+      ],
       variants: d.variants.map((v) => (v.id === variantId ? { ...v, stock: v.stock - qty } : v)),
     }))
   }, [])
 
-  const recordBill = useCallback(({ buyerId, date, invoiceNo, items }) => {
-    if (!buyerId || !Array.isArray(items) || items.length === 0) return null
-    const billId = uid()
-    const billDate = date || todayStr()
-    const cleanItems = items.map((item) => ({
-      variantId: item.variantId,
-      qty: Number(item.qty) || 0,
-      price: Number(item.price) || 0,
-    }))
-    const totalUnits = cleanItems.reduce((sum, x) => sum + x.qty, 0)
-    const totalAmount = cleanItems.reduce((sum, x) => sum + x.qty * x.price, 0)
-    const billRecord = {
-      id: billId,
-      invoiceNo,
-      buyerId,
-      date: billDate,
-      items: cleanItems,
-      totalUnits,
-      totalAmount,
-    }
-
-    setData((d) => {
-      const qtyByVariant = new Map()
-      const newSales = cleanItems.map((item) => {
-        qtyByVariant.set(
-          item.variantId,
-          (qtyByVariant.get(item.variantId) || 0) + item.qty
-        )
-        return {
-          id: uid(),
-          billId,
-          invoiceNo,
-          buyerId,
-          variantId: item.variantId,
-          price: item.price,
-          qty: item.qty,
-          date: billDate,
-        }
-      })
-      return {
-        ...d,
-        bills: [...(d.bills || []), billRecord],
-        sales: [...d.sales, ...newSales],
-        variants: d.variants.map((v) =>
-          qtyByVariant.has(v.id)
-            ? { ...v, stock: v.stock - qtyByVariant.get(v.id) }
-            : v
-        ),
+  const recordBill = useCallback(
+    ({ buyerId, date, invoiceNo, items, initialPayment = null }) => {
+      const payload = {
+        buyerId,
+        date: date || todayStr(),
+        invoiceNo,
+        items,
+        initialPayment,
       }
-    })
-
-    return billRecord
-  }, [])
+      const idBatch = createIdBatch()
+      const preview = applyRecordBill(dataRef.current, payload, idBatch.capture)
+      if (!preview.ok) return { ok: false, error: preview.error, bill: null }
+      setData((d) => {
+        const res = applyRecordBill(d, payload, idBatch.makeReplayer())
+        return res.ok ? res.state : d
+      })
+      return { ok: true, bill: preview.bill, payment: preview.payment }
+    },
+    []
+  )
 
   const undoBill = useCallback((billId) => {
+    const check = applyUndoBill(dataRef.current, billId)
+    if (!check.ok) return { ok: false, error: check.error }
     setData((d) => {
-      const billSales = d.sales.filter((s) => s.billId === billId)
-      const bill = (d.bills || []).find((b) => b.id === billId)
-      if (!bill && billSales.length === 0) return d
-
-      const restoreByVariant = new Map()
-      const sourceItems = billSales.length > 0 ? billSales : bill?.items || []
-      for (const item of sourceItems) {
-        restoreByVariant.set(
-          item.variantId,
-          (restoreByVariant.get(item.variantId) || 0) + (Number(item.qty) || 0)
-        )
-      }
-
-      return {
-        ...d,
-        bills: (d.bills || []).filter((b) => b.id !== billId),
-        sales: d.sales.filter((s) => s.billId !== billId),
-        variants: d.variants.map((v) =>
-          restoreByVariant.has(v.id)
-            ? { ...v, stock: v.stock + restoreByVariant.get(v.id) }
-            : v
-        ),
-      }
+      const res = applyUndoBill(d, billId)
+      return res.ok ? res.state : d
     })
+    return { ok: true }
   }, [])
 
   const undoSale = useCallback((saleId) => {
+    const check = applyUndoSale(dataRef.current, saleId)
+    if (!check.ok) return { ok: false, error: check.error }
     setData((d) => {
-      const s = d.sales.find((x) => x.id === saleId)
-      if (!s) return d
-      const nextSales = d.sales.filter((x) => x.id !== saleId)
-      const nextBills = s.billId
-        ? (d.bills || [])
-            .map((b) => {
-              if (b.id !== s.billId) return b
-              const remainingSales = nextSales.filter((x) => x.billId === b.id)
-              if (remainingSales.length === 0) return null
-              return {
-                ...b,
-                items: remainingSales.map((x) => ({
-                  variantId: x.variantId,
-                  qty: x.qty,
-                  price: x.price,
-                })),
-                totalUnits: remainingSales.reduce((sum, x) => sum + x.qty, 0),
-                totalAmount: remainingSales.reduce((sum, x) => sum + x.qty * x.price, 0),
-              }
-            })
-            .filter(Boolean)
-        : d.bills || []
-
-      return {
-        ...d,
-        bills: nextBills,
-        sales: nextSales,
-        variants: d.variants.map((v) =>
-          v.id === s.variantId ? { ...v, stock: v.stock + s.qty } : v
-        ),
-      }
+      const res = applyUndoSale(d, saleId)
+      return res.ok ? res.state : d
     })
+    return { ok: true }
+  }, [])
+
+  const recordPayment = useCallback((payload) => {
+    const idBatch = createIdBatch()
+    const check = applyRecordPayment(dataRef.current, payload, idBatch.capture)
+    if (!check.ok) return { ok: false, error: check.error }
+    setData((d) => {
+      const res = applyRecordPayment(d, payload, idBatch.makeReplayer())
+      return res.ok ? res.state : d
+    })
+    return { ok: true, payment: check.payment, balance: check.balance }
+  }, [])
+
+  const initializeLegacyPaymentTracking = useCallback((payload) => {
+    const check = applyInitializeLegacyTracking(dataRef.current, payload)
+    if (!check.ok) return { ok: false, error: check.error }
+    setData((d) => {
+      const res = applyInitializeLegacyTracking(d, payload)
+      return res.ok ? res.state : d
+    })
+    return { ok: true, balance: check.balance }
   }, [])
 
   return {
@@ -363,6 +373,12 @@ export function useShopData() {
       recordBill,
       undoBill,
       undoSale,
+      recordPayment,
+      initializeLegacyPaymentTracking,
+      getTransactionPayments: (transactionType, transactionId) =>
+        getTransactionPayments(dataRef.current, transactionType, transactionId),
+      getTransactionBalance: (transactionType, transactionId) =>
+        getTransactionBalance(dataRef.current, transactionType, transactionId),
     },
   }
 }

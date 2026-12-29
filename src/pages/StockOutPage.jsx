@@ -12,6 +12,7 @@ import {
   variantLabel,
 } from '../lib/calculations'
 import { money, todayStr } from '../lib/format'
+import { PAYMENT_METHODS, canUndoTransaction, roundMoney } from '../lib/ledger'
 import { normalizeManualScan } from '../services/scannerAdapter'
 
 function resolveBuyerPricing(data, variantId, buyerId) {
@@ -50,6 +51,10 @@ export default function StockOutPage({ data, actions }) {
   const [confirmNegative, setConfirmNegative] = useState(false)
   const [activeReceipt, setActiveReceipt] = useState(null)
   const [historyView, setHistoryView] = useState('bills') // 'bills' | 'items'
+  const [receivedNow, setReceivedNow] = useState('0')
+  const [receivedFull, setReceivedFull] = useState(false)
+  const [paymentMethod, setPaymentMethod] = useState('Cash')
+  const [historyNotice, setHistoryNotice] = useState('')
 
   // Recalculate unedited cart prices when buyer changes
   function handleBuyerChange(nextBuyerId) {
@@ -207,6 +212,15 @@ export default function StockOutPage({ data, actions }) {
     return { totalUnits, totalAmount, invalidPrices, overStockItems }
   }, [cart, data])
 
+  const roundedBillTotal = roundMoney(cartSummary.totalAmount)
+  const effectiveReceivedNow = receivedFull
+    ? roundedBillTotal
+    : receivedNow === ''
+      ? 0
+      : parseFloat(receivedNow)
+  const showPaymentMethod =
+    Number.isFinite(effectiveReceivedNow) && effectiveReceivedNow > 0
+
   function completeBill() {
     setCheckoutError('')
     if (!buyerId) {
@@ -228,8 +242,18 @@ export default function StockOutPage({ data, actions }) {
       return
     }
 
+    const receivedNowNum = effectiveReceivedNow
+    if (!Number.isFinite(receivedNowNum) || receivedNowNum < 0) {
+      setCheckoutError('Amount received now cannot be negative.')
+      return
+    }
+    if (roundMoney(receivedNowNum) > roundedBillTotal + 0.005) {
+      setCheckoutError('Amount received now cannot exceed the grand bill total.')
+      return
+    }
+
     const invoiceNo = nextInvoiceNo(data)
-    const bill = actions.recordBill({
+    const result = actions.recordBill({
       buyerId,
       date,
       invoiceNo,
@@ -238,13 +262,63 @@ export default function StockOutPage({ data, actions }) {
         qty: Math.max(1, parseInt(item.qty, 10) || 1),
         price: parseFloat(item.price) || 0,
       })),
+      initialPayment:
+        roundMoney(receivedNowNum) > 0
+          ? { amount: roundMoney(receivedNowNum), method: paymentMethod, date }
+          : null,
     })
 
+    if (result && result.ok === false) {
+      setCheckoutError(result.error || 'Could not complete bill.')
+      return
+    }
+
+    const bill = result?.bill || result
     if (bill) {
       setCart([])
       setConfirmNegative(false)
       setScannerFeedback(null)
+      setReceivedNow('0')
+      setReceivedFull(false)
+      setPaymentMethod('Cash')
+      setHistoryNotice('')
       setActiveReceipt(bill)
+    }
+  }
+
+  function handleUndoBill(bill) {
+    setHistoryNotice('')
+    const check = canUndoTransaction(data, 'bill', bill.id)
+    if (!check.allowed) {
+      setHistoryNotice(check.reason)
+      return
+    }
+    if (!confirm(`Undo bill ${bill.invoiceNo}? Stock for all items will be restored.`)) {
+      return
+    }
+    const res = actions.undoBill(bill.id)
+    if (res && res.ok === false) {
+      setHistoryNotice(res.error)
+    }
+  }
+
+  function handleUndoSale(sale) {
+    setHistoryNotice('')
+    const check = sale.billId
+      ? canUndoTransaction(data, 'bill', sale.billId)
+      : canUndoTransaction(data, 'sale', sale.id)
+    if (!check.allowed) {
+      setHistoryNotice(
+        sale.billId
+          ? 'Cannot undo this line item because its parent bill has recorded payments or an opening settled amount.'
+          : check.reason
+      )
+      return
+    }
+    if (!confirm('Undo this sale line? Stock will be added back.')) return
+    const res = actions.undoSale(sale.id)
+    if (res && res.ok === false) {
+      setHistoryNotice(res.error)
     }
   }
 
@@ -552,6 +626,60 @@ export default function StockOutPage({ data, actions }) {
               <strong>{money(cartSummary.totalAmount)}</strong>
             </div>
 
+            <div className="initial-payment-box">
+              <label className="initial-payment-check">
+                <input
+                  type="checkbox"
+                  checked={receivedFull}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                    setReceivedFull(next)
+                    if (!next) setReceivedNow('0')
+                    setCheckoutError('')
+                  }}
+                />
+                <span>
+                  Received in full
+                  {roundedBillTotal > 0 ? ` (${money(roundedBillTotal)})` : ''}
+                </span>
+              </label>
+              <label htmlFor="outReceivedNow">Amount received now (₹, optional)</label>
+              <input
+                id="outReceivedNow"
+                type="number"
+                min="0"
+                step="0.01"
+                value={receivedFull ? String(roundedBillTotal) : receivedNow}
+                onChange={(e) => {
+                  setReceivedFull(false)
+                  setReceivedNow(e.target.value)
+                  setCheckoutError('')
+                }}
+                placeholder="0.00"
+              />
+              {showPaymentMethod && (
+                <>
+                  <label htmlFor="outPayMethod">Payment method</label>
+                  <select
+                    id="outPayMethod"
+                    value={paymentMethod}
+                    onChange={(e) => setPaymentMethod(e.target.value)}
+                  >
+                    {PAYMENT_METHODS.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
+              <div className="initial-payment-note">
+                {receivedFull && roundedBillTotal > 0
+                  ? `Full amount (${money(roundedBillTotal)}) will be recorded as received via ${paymentMethod} in the buyer ledger.`
+                  : 'Leave at ₹0 to save this bill as unpaid in the buyer ledger.'}
+              </div>
+            </div>
+
             {checkoutError && <div className="hint danger-hint">{checkoutError}</div>}
 
             {confirmNegative && cartSummary.overStockItems.length > 0 && (
@@ -583,6 +711,8 @@ export default function StockOutPage({ data, actions }) {
                 onClick={() => {
                   setCart([])
                   setConfirmNegative(false)
+                  setReceivedFull(false)
+                  setReceivedNow('0')
                   setCheckoutError('')
                 }}
               >
@@ -616,6 +746,12 @@ export default function StockOutPage({ data, actions }) {
               </button>
             </div>
           </div>
+
+          {historyNotice && (
+            <div className="hint danger-hint" style={{ marginTop: 14 }}>
+              {historyNotice}
+            </div>
+          )}
 
           <div className="table-wrap" style={{ marginTop: 14 }}>
             {historyView === 'bills' ? (
@@ -667,11 +803,7 @@ export default function StockOutPage({ data, actions }) {
                               <button
                                 type="button"
                                 className="ghost"
-                                onClick={() =>
-                                  confirm(
-                                    `Undo bill ${bill.invoiceNo}? Stock for all items will be restored.`
-                                  ) && actions.undoBill(bill.id)
-                                }
+                                onClick={() => handleUndoBill(bill)}
                               >
                                 Undo
                               </button>
@@ -722,11 +854,7 @@ export default function StockOutPage({ data, actions }) {
                             <button
                               type="button"
                               className="ghost"
-                              onClick={() =>
-                                confirm(
-                                  'Undo this sale line? Stock will be added back.'
-                                ) && actions.undoSale(s.id)
-                              }
+                              onClick={() => handleUndoSale(s)}
                             >
                               Undo
                             </button>

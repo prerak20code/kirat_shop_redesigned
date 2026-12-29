@@ -986,3 +986,79 @@ input:focus-visible, select:focus-visible { outline: 2px solid rgba(168, 201, 70
   .qr-sticker-grid { grid-template-columns: repeat(3, 1fr) !important; gap: 8px !important; }
 }
 
+/* Buyer & Supplier Ledger (Khata Management) */
+.badge.neutral { background: var(--surface-muted); color: var(--ink-soft); border-color: var(--line-strong); }
+.ghost.ghost-action:hover {
+  border-color: var(--accent-deep); color: #263814; background: var(--accent-soft);
+}
+.tname-link {
+  border: none; background: none; padding: 0; margin: 0; text-align: left; cursor: pointer;
+  color: var(--ink-strong); font-weight: 730; letter-spacing: -.01em;
+}
+.tname-link:hover { color: #36571b; text-decoration: underline; }
+.tname-link.mono { font-family: var(--mono); font-size: 10.5px; }
+.ledger-back-row { margin-bottom: 14px; }
+.ledger-untracked-note { margin-bottom: 18px; }
+.ledger-modal-top { z-index: 120; }
+.ledger-modal-card { max-width: 520px; }
+.ledger-detail-modal { max-width: 780px; }
+.ledger-detail-body { display: flex; flex-direction: column; gap: 18px; }
+.ledger-mini-summary {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+  padding: 12px; margin-bottom: 16px; border-radius: 10px;
+  background: var(--surface-soft); border: 1px solid var(--line);
+}
+.ledger-mini-summary.is-four { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 0; }
+.ledger-mini-summary > div { min-width: 0; }
+.ledger-mini-summary span {
+  display: block; font-size: 9px; font-weight: 800; letter-spacing: .07em;
+  text-transform: uppercase; color: var(--ink-faint); margin-bottom: 5px;
+}
+.ledger-mini-summary strong {
+  font-family: var(--mono); font-size: 13px; color: var(--ink-strong); font-variant-numeric: tabular-nums;
+}
+.ledger-mini-summary .is-due strong { color: var(--danger); }
+.ledger-status-slot { margin-top: 2px; }
+.ledger-section h4 {
+  margin: 0 0 10px; font-size: 11px; font-weight: 800; letter-spacing: .02em; color: var(--ink);
+}
+.ledger-section-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap;
+}
+.ledger-section-head h4 { margin: 0; }
+.ledger-inline-cta { height: 34px; padding: 0 12px; font-size: 11px; }
+.ledger-subtable { min-width: 520px; }
+.ledger-opening-row td { background: var(--surface-soft); color: var(--ink); }
+.ledger-empty-compact { padding: 24px 14px; border: 1px dashed var(--line-strong); border-radius: 10px; }
+.ledger-field-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.ledger-fill-btn { font-size: 10.5px; margin-bottom: 7px; }
+.initial-payment-box {
+  margin: 0 0 14px; padding: 12px 13px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--surface-soft);
+}
+.initial-payment-box input, .initial-payment-box select { background: #fff; margin-bottom: 10px; }
+.initial-payment-check {
+  display: inline-flex; align-items: center; gap: 7px; margin: 0 0 10px;
+  font-size: 11px; font-weight: 600; color: var(--ink); letter-spacing: 0;
+  text-transform: none; cursor: pointer; user-select: none;
+}
+.initial-payment-check input[type="checkbox"] {
+  width: 15px; height: 15px; min-height: 0; margin: 0; padding: 0;
+  accent-color: var(--accent); cursor: pointer; flex: 0 0 auto;
+}
+.initial-payment-note { font-size: 10px; color: var(--ink-soft); line-height: 1.45; }
+
+@media (max-width: 680px) {
+  .ledger-mini-summary, .ledger-mini-summary.is-four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ledger-modal-card .modal-foot, .ledger-detail-modal .modal-foot {
+    flex-direction: column-reverse; align-items: stretch;
+  }
+  .ledger-modal-card .modal-foot .quick-action,
+  .ledger-detail-modal .modal-foot .quick-action { width: 100%; }
+}
+
+

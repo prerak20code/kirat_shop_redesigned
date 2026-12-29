@@ -1,11 +1,34 @@
 import { useState } from 'react'
 import { RegMark } from '../components/Bits'
+import PartyLedgerView from '../components/PartyLedgerView'
 import { supplierAvgCost } from '../lib/calculations'
+import { canRemoveSupplier } from '../lib/ledger'
 import { money } from '../lib/format'
 
 export default function SuppliersPage({ data, actions }) {
   const [name, setName] = useState('')
   const [contact, setContact] = useState('')
+  const [selectedSupplierId, setSelectedSupplierId] = useState(null)
+  const [notice, setNotice] = useState(null)
+
+  const selectedSupplier = selectedSupplierId
+    ? data.suppliers.find((s) => s.id === selectedSupplierId) || null
+    : null
+
+  if (selectedSupplier) {
+    return (
+      <PartyLedgerView
+        partyType="supplier"
+        party={selectedSupplier}
+        data={data}
+        actions={actions}
+        onBack={() => {
+          setSelectedSupplierId(null)
+          setNotice(null)
+        }}
+      />
+    )
+  }
 
   function submit(e) {
     e.preventDefault()
@@ -13,6 +36,22 @@ export default function SuppliersPage({ data, actions }) {
     actions.addSupplier(name, contact)
     setName('')
     setContact('')
+    setNotice(null)
+  }
+
+  function handleRemoveSupplier(supplier) {
+    const check = canRemoveSupplier(data, supplier.id)
+    if (!check.allowed) {
+      setNotice({ tone: 'warn', text: check.reason })
+      return
+    }
+    if (!confirm(`Remove supplier "${supplier.name}"?`)) return
+    const res = actions.removeSupplier(supplier.id)
+    if (res && res.ok === false) {
+      setNotice({ tone: 'warn', text: res.error })
+    } else {
+      setNotice({ tone: 'ok', text: `Removed supplier "${supplier.name}".` })
+    }
   }
 
   return (
@@ -22,10 +61,18 @@ export default function SuppliersPage({ data, actions }) {
       <div className="page-head">
         <div>
           <h2 className="title">Suppliers</h2>
-          <div className="desc">Manage supplier contacts and review purchase activity at a glance.</div>
+          <div className="desc">
+            Manage supplier contacts, purchase history, and supplier khata payables.
+          </div>
         </div>
         <div className="sheet-tag">DIRECTORY / {data.suppliers.length} SUPPLIERS</div>
       </div>
+
+      {notice && (
+        <div className={`hint ${notice.tone === 'warn' ? 'danger-hint' : ''}`}>
+          {notice.text}
+        </div>
+      )}
 
       <div className="grid2">
         <div className="card">
@@ -46,7 +93,13 @@ export default function SuppliersPage({ data, actions }) {
             <div className="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Name</th><th>Contact</th><th className="num">Supplied</th><th className="num">Weighted avg. cost</th><th></th></tr>
+                  <tr>
+                    <th>Name</th>
+                    <th>Contact</th>
+                    <th className="num">Supplied</th>
+                    <th className="num">Weighted avg. cost</th>
+                    <th></th>
+                  </tr>
                 </thead>
                 <tbody>
                   {data.suppliers.length === 0 && (
@@ -57,17 +110,41 @@ export default function SuppliersPage({ data, actions }) {
                     const avg = supplierAvgCost(data, s.id)
                     return (
                       <tr key={s.id}>
-                        <td className="tname">{s.name}</td>
+                        <td className="tname">
+                          <button
+                            type="button"
+                            className="tname-link"
+                            onClick={() => {
+                              setNotice(null)
+                              setSelectedSupplierId(s.id)
+                            }}
+                          >
+                            {s.name}
+                          </button>
+                        </td>
                         <td>{s.contact || '—'}</td>
                         <td className="num">{list.length}</td>
                         <td className="num">{avg !== null ? money(avg) : '—'}</td>
                         <td>
-                          <button
-                            className="ghost"
-                            onClick={() => confirm('Remove this supplier?') && actions.removeSupplier(s.id)}
-                          >
-                            Remove
-                          </button>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="ghost ghost-action"
+                              onClick={() => {
+                                setNotice(null)
+                                setSelectedSupplierId(s.id)
+                              }}
+                            >
+                              View Ledger
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() => handleRemoveSupplier(s)}
+                            >
+                              Remove
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     )
