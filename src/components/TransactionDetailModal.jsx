@@ -98,6 +98,9 @@ export default function TransactionDetailModal({
                         {!item.exists && (
                           <div className="tsub">Removed from catalogue</div>
                         )}
+                        {isBuyer && item.costBasisSupplierName && (
+                          <div className="tsub">Supplier: {item.costBasisSupplierName}</div>
+                        )}
                       </td>
                       <td>{item.brand || '—'}</td>
                       <td>{item.vehicle || '—'}</td>

@@ -20,6 +20,7 @@ export default function PartNumberSearch({
   inlineList = false,
   clearOnSelect = true,
   includeBarcodeFallback = true,
+  includeNameAndVehicle = false,
   emptyScopeHint = '',
   onEmptyFallbackAction = null,
   emptyFallbackLabel = '',
@@ -66,8 +67,9 @@ export default function PartNumberSearch({
       minChars: MIN_QUERY_LENGTH,
       limit: MAX_RESULTS,
       includeBarcodeFallback,
+      includeNameAndVehicle,
     })
-  }, [variants, products, debouncedQuery, includeBarcodeFallback])
+  }, [variants, products, debouncedQuery, includeBarcodeFallback, includeNameAndVehicle])
 
   // Reset highlighted index whenever the result list updates
   useEffect(() => {
@@ -222,16 +224,20 @@ export default function PartNumberSearch({
           {!hasMinChars ? (
             <div className="part-search-status">
               {emptyScopeHint ||
-                `Type at least ${MIN_QUERY_LENGTH} characters of the part number to search.`}
+                (includeNameAndVehicle
+                  ? `Type at least ${MIN_QUERY_LENGTH} characters (part no., name, or vehicle model).`
+                  : `Type at least ${MIN_QUERY_LENGTH} characters of the part number to search.`)}
             </div>
           ) : isSearching ? (
             <div className="part-search-status" role="status">
-              Searching part numbers…
+              {includeNameAndVehicle ? 'Searching parts…' : 'Searching part numbers…'}
             </div>
           ) : results.length === 0 ? (
             <div className="part-search-empty">
               <div>
-                No variants found matching part number{' '}
+                {includeNameAndVehicle
+                  ? 'No parts found matching '
+                  : 'No variants found matching part number '}
                 <strong className="mono">&ldquo;{debouncedQuery}&rdquo;</strong>.
               </div>
               {onEmptyFallbackAction && emptyFallbackLabel && (

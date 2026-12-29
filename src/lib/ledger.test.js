@@ -853,3 +853,81 @@ test('Per-item and bill-level discounts compute, validate, persist to ledger, an
   assert.equal(costSale.costBasisSupplierId, 's1')
   assert.equal(costSale.costBasisUnitCost, 650)
 })
+
+test('Same part from two different suppliers can be billed on separate lines in one bill', () => {
+  const makeId = createIdMaker('split')
+  let state = createBaseState()
+  // Ensure two suppliers exist
+  state.suppliers = [
+    { id: 's1', name: 'Metro Auto Distributors', contact: '9876543210' },
+    { id: 's2', name: 'Apex Spares', contact: '9000011111' },
+  ]
+  state.variants = state.variants.map((v) =>
+    v.id === 'v1' ? { ...v, stock: 15 } : v
+  )
+
+  const splitBill = applyRecordBill(
+    state,
+    {
+      buyerId: 'b1',
+      date: '2026-12-29',
+      invoiceNo: 'INV-SPLIT-1',
+      items: [
+        {
+          variantId: 'v1',
+          qty: 10,
+          price: 800,
+          costBasisSupplierId: 's1',
+          costBasisUnitCost: 600,
+        },
+        {
+          variantId: 'v1',
+          qty: 1,
+          price: 820,
+          costBasisSupplierId: 's2',
+          costBasisUnitCost: 650,
+        },
+      ],
+    },
+    makeId
+  )
+  assert.equal(splitBill.ok, true)
+  state = splitBill.state
+
+  // Combined 11 units deducted from v1 (15 - 11 = 4)
+  assert.equal(state.variants.find((v) => v.id === 'v1').stock, 4)
+  assert.equal(splitBill.bill.items.length, 2)
+  assert.equal(splitBill.bill.totalUnits, 11)
+  assert.equal(splitBill.bill.totalAmount, 8820)
+
+  // Two distinct sale records created with their own supplier cost basis
+  const billSales = state.sales.filter((s) => s.billId === splitBill.bill.id)
+  assert.equal(billSales.length, 2)
+  assert.equal(billSales[0].costBasisSupplierId, 's1')
+  assert.equal(billSales[0].qty, 10)
+  assert.equal(billSales[1].costBasisSupplierId, 's2')
+  assert.equal(billSales[1].qty, 1)
+
+  // Buyer ledger preserves both lines and resolves supplier names without duplicating bills
+  const entries = buildBuyerLedgerEntries(state, 'b1')
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].lineItems.length, 2)
+  assert.equal(entries[0].lineItems[0].costBasisSupplierName, 'Metro Auto Distributors')
+  assert.equal(entries[0].lineItems[1].costBasisSupplierName, 'Apex Spares')
+
+  // Undoing one split line preserves costBasisSupplierId & unit cost on the remaining line
+  const afterUndoOne = applyUndoSale(state, billSales[1].id)
+  assert.equal(afterUndoOne.ok, true)
+  assert.equal(afterUndoOne.state.variants.find((v) => v.id === 'v1').stock, 5)
+  const rebuiltBill = afterUndoOne.state.bills.find((b) => b.id === splitBill.bill.id)
+  assert.equal(rebuiltBill.items.length, 1)
+  assert.equal(rebuiltBill.items[0].costBasisSupplierId, 's1')
+  assert.equal(rebuiltBill.items[0].costBasisUnitCost, 600)
+  assert.equal(rebuiltBill.totalAmount, 8000)
+
+  // Undoing the full original split bill restores all 11 units back to 15
+  const afterUndoAll = applyUndoBill(state, splitBill.bill.id)
+  assert.equal(afterUndoAll.ok, true)
+  assert.equal(afterUndoAll.state.variants.find((v) => v.id === 'v1').stock, 15)
+})
+

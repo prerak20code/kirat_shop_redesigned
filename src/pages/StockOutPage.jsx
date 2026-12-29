@@ -44,10 +44,15 @@ function resolveBuyerPricing(data, variantId, buyerId) {
   }
 }
 
+let cartLineCounter = 0
+function createCartLineId() {
+  return `line-${++cartLineCounter}`
+}
+
 export default function StockOutPage({ data, actions }) {
   const [buyerId, setBuyerId] = useState('')
   const [date, setDate] = useState(todayStr())
-  const [cart, setCart] = useState([]) // [{ variantId, qty, price, priceEdited }]
+  const [cart, setCart] = useState([]) // [{ lineId, variantId, qty, price, priceEdited, ... }]
 
   const [scanInput, setScanInput] = useState('')
   const [scannerOpen, setScannerOpen] = useState(false)
@@ -86,16 +91,23 @@ export default function StockOutPage({ data, actions }) {
     setConfirmNegative(false)
 
     setCart((prev) => {
-      const existing = prev.find((x) => x.variantId === variant.id)
-      if (existing) {
-        return prev.map((x) =>
-          x.variantId === variant.id ? { ...x, qty: x.qty + qtyToAdd } : x
+      let existingIdx = -1
+      for (let i = prev.length - 1; i >= 0; i -= 1) {
+        if (prev[i].variantId === variant.id) {
+          existingIdx = i
+          break
+        }
+      }
+      if (existingIdx !== -1) {
+        return prev.map((x, idx) =>
+          idx === existingIdx ? { ...x, qty: x.qty + qtyToAdd } : x
         )
       }
       const pricing = resolveBuyerPricing(data, variant.id, buyerId)
       return [
         ...prev,
         {
+          lineId: createCartLineId(),
           variantId: variant.id,
           qty: qtyToAdd,
           price: pricing.assumedPrice,
@@ -103,6 +115,7 @@ export default function StockOutPage({ data, actions }) {
           discountType: 'amount',
           discountValue: '',
           discountOpen: false,
+          selectedSupplierId: null,
         },
       ]
     })
@@ -114,7 +127,9 @@ export default function StockOutPage({ data, actions }) {
 
     if (match.status === 'unique') {
       const matched = match.variant
-      const currentInCart = cart.find((x) => x.variantId === matched.id)?.qty || 0
+      const currentInCart = cart
+        .filter((x) => x.variantId === matched.id)
+        .reduce((sum, x) => sum + (Number(x.qty) || 0), 0)
       addVariantToCart(matched, 1)
       setScannerFeedback({
         tone: 'ok',
@@ -156,7 +171,9 @@ export default function StockOutPage({ data, actions }) {
 
   function handlePartSearchSelect(variant, sharedContext = null) {
     if (!variant) return
-    const currentInCart = cart.find((x) => x.variantId === variant.id)?.qty || 0
+    const currentInCart = cart
+      .filter((x) => x.variantId === variant.id)
+      .reduce((sum, x) => sum + (Number(x.qty) || 0), 0)
     addVariantToCart(variant, 1)
     const partNoText = variant.partNo ? ` (${variant.partNo})` : ''
     if (sharedContext?.code) {
@@ -172,59 +189,108 @@ export default function StockOutPage({ data, actions }) {
     }
   }
 
-  function updateItemQty(variantId, nextQty) {
+  function splitCartItemForOtherSupplier(lineId) {
+    const srcIdx = cart.findIndex((item) => item.lineId === lineId)
+    if (srcIdx === -1) return
+    const src = cart[srcIdx]
+    const costInfo = purchaseCostByVariant.get(src.variantId)
+    const stockInfo = supplierStockByVariant.get(src.variantId)
+    const usedSupplierIds = new Set(
+      cart
+        .filter((item) => item.variantId === src.variantId && item.selectedSupplierId)
+        .map((item) => item.selectedSupplierId)
+    )
+    const unusedSuppliers = (costInfo?.suppliers || []).filter(
+      (s) => s.supplierId && !usedSupplierIds.has(s.supplierId)
+    )
+    const preferredUnused =
+      unusedSuppliers.find((s) => {
+        const st = stockInfo?.suppliers.find((x) => x.supplierId === s.supplierId)
+        return st ? st.remainingUnits > 0 : false
+      }) || unusedSuppliers[0]
+
+    const newLineId = createCartLineId()
+    const newLine = {
+      lineId: newLineId,
+      variantId: src.variantId,
+      qty: 1,
+      price: src.price,
+      priceEdited: src.price !== '' || src.priceEdited,
+      discountType: 'amount',
+      discountValue: '',
+      discountOpen: false,
+      selectedSupplierId: preferredUnused ? preferredUnused.supplierId : null,
+    }
+
+    setCheckoutError('')
+    setConfirmNegative(false)
+    setCart((prev) => {
+      const idx = prev.findIndex((item) => item.lineId === lineId)
+      if (idx === -1) return [...prev, newLine]
+      return [...prev.slice(0, idx + 1), newLine, ...prev.slice(idx + 1)]
+    })
+    setExpandedCostIds((prev) => ({
+      ...prev,
+      [newLineId]: true,
+    }))
+  }
+
+  function updateItemQty(lineId, nextQty) {
     const qty = Math.max(1, parseInt(nextQty, 10) || 1)
     setConfirmNegative(false)
     setCart((prev) =>
-      prev.map((item) =>
-        item.variantId === variantId ? { ...item, qty } : item
-      )
+      prev.map((item) => (item.lineId === lineId ? { ...item, qty } : item))
     )
   }
 
-  function updateItemPrice(variantId, nextPrice) {
+  function updateItemPrice(lineId, nextPrice) {
     setCheckoutError('')
     setCart((prev) =>
       prev.map((item) =>
-        item.variantId === variantId
+        item.lineId === lineId
           ? { ...item, price: nextPrice, priceEdited: true }
           : item
       )
     )
   }
 
-  function updateItemDiscount(variantId, patch) {
+  function updateItemDiscount(lineId, patch) {
     setCheckoutError('')
     setCart((prev) =>
-      prev.map((item) =>
-        item.variantId === variantId ? { ...item, ...patch } : item
-      )
+      prev.map((item) => (item.lineId === lineId ? { ...item, ...patch } : item))
     )
   }
 
-  function removeItem(variantId) {
+  function removeItem(lineId) {
     setConfirmNegative(false)
-    setCart((prev) => prev.filter((item) => item.variantId !== variantId))
+    setCart((prev) => prev.filter((item) => item.lineId !== lineId))
+    setExpandedCostIds((prev) => {
+      if (!(lineId in prev)) return prev
+      const next = { ...prev }
+      delete next[lineId]
+      return next
+    })
   }
 
-  function selectCostSupplier(variantId, supplierId) {
+  function selectCostSupplier(lineId, supplierId) {
+    setConfirmNegative(false)
     setCart((prev) =>
       prev.map((item) =>
-        item.variantId === variantId
+        item.lineId === lineId
           ? { ...item, selectedSupplierId: supplierId || null }
           : item
       )
     )
     setExpandedCostIds((prev) => ({
       ...prev,
-      [variantId]: false,
+      [lineId]: false,
     }))
   }
 
-  function toggleSupplierCostBreakdown(variantId) {
+  function toggleSupplierCostBreakdown(lineId) {
     setExpandedCostIds((prev) => ({
       ...prev,
-      [variantId]: !prev[variantId],
+      [lineId]: !prev[lineId],
     }))
   }
 
@@ -253,14 +319,32 @@ export default function StockOutPage({ data, actions }) {
     let invalidPrices = 0
     let invalidItemDiscounts = 0
     const overStockItems = []
+    const overSupplierStockItems = []
     const lineResults = new Map()
     const validPricingItems = []
+    const totalQtyByVariant = new Map()
+    const totalQtyByVariantSupplier = new Map()
+    const lineCountByVariant = new Map()
 
     for (const item of cart) {
-      const v = data.variants.find((x) => x.id === item.variantId)
       const q = Math.max(1, parseInt(item.qty, 10) || 0)
       const p = parseFloat(item.price)
       totalUnits += q
+      totalQtyByVariant.set(
+        item.variantId,
+        (totalQtyByVariant.get(item.variantId) || 0) + q
+      )
+      lineCountByVariant.set(
+        item.variantId,
+        (lineCountByVariant.get(item.variantId) || 0) + 1
+      )
+      if (item.selectedSupplierId) {
+        const key = `${item.variantId}::${item.selectedSupplierId}`
+        totalQtyByVariantSupplier.set(
+          key,
+          (totalQtyByVariantSupplier.get(key) || 0) + q
+        )
+      }
       const priceValid = item.price !== '' && !Number.isNaN(p) && p >= 0
       if (!priceValid) {
         invalidPrices += 1
@@ -271,7 +355,7 @@ export default function StockOutPage({ data, actions }) {
         item.discountType,
         item.discountValue
       )
-      lineResults.set(item.variantId, {
+      lineResults.set(item.lineId, {
         ...lineCalc,
         priceValid,
       })
@@ -285,11 +369,36 @@ export default function StockOutPage({ data, actions }) {
         discountType: item.discountType || 'amount',
         discountValue: lineCalc.ok ? item.discountValue : 0,
       })
-      if (v && q > v.stock) {
+    }
+
+    for (const [variantId, totalQty] of totalQtyByVariant.entries()) {
+      const v = data.variants.find((x) => x.id === variantId)
+      if (v && totalQty > v.stock) {
         overStockItems.push({
+          variantId,
           name: variantLabel(data, v),
           stock: v.stock,
-          qty: q,
+          qty: totalQty,
+        })
+      }
+    }
+
+    for (const [key, totalQty] of totalQtyByVariantSupplier.entries()) {
+      const sep = key.indexOf('::')
+      const variantId = key.slice(0, sep)
+      const supplierId = key.slice(sep + 2)
+      const v = data.variants.find((x) => x.id === variantId)
+      const supStock = supplierStockByVariant
+        .get(variantId)
+        ?.suppliers.find((s) => s.supplierId === supplierId)
+      if (v && supStock && totalQty > supStock.remainingUnits) {
+        overSupplierStockItems.push({
+          variantId,
+          supplierId,
+          supplierName: supStock.supplierName,
+          name: variantLabel(data, v),
+          remainingUnits: supStock.remainingUnits,
+          qty: totalQty,
         })
       }
     }
@@ -310,7 +419,7 @@ export default function StockOutPage({ data, actions }) {
     const billDiscAmt = pricing.ok ? pricing.billDiscountAmount : 0
 
     for (const item of cart) {
-      const lineRes = lineResults.get(item.variantId)
+      const lineRes = lineResults.get(item.lineId)
       const costInfo = purchaseCostByVariant.get(item.variantId)
       if (!lineRes?.priceValid || !costInfo?.hasHistory) continue
       const selectedSup = item.selectedSupplierId
@@ -336,6 +445,10 @@ export default function StockOutPage({ data, actions }) {
 
     return {
       totalUnits,
+      distinctVariantCount: totalQtyByVariant.size,
+      totalQtyByVariant,
+      totalQtyByVariantSupplier,
+      lineCountByVariant,
       subtotalAmount: pricing.subtotalAmount,
       itemDiscountTotal: pricing.itemDiscountTotal,
       afterItemDiscountAmount: pricing.afterItemDiscountAmount,
@@ -346,6 +459,7 @@ export default function StockOutPage({ data, actions }) {
       invalidPrices,
       invalidItemDiscounts,
       overStockItems,
+      overSupplierStockItems,
       lineResults,
       costTrackedItems,
       customSupplierCount,
@@ -354,7 +468,14 @@ export default function StockOutPage({ data, actions }) {
       estimatedProfit,
       estimatedMarginPct,
     }
-  }, [cart, data, billDiscountType, billDiscountValue, purchaseCostByVariant])
+  }, [
+    cart,
+    data,
+    billDiscountType,
+    billDiscountValue,
+    purchaseCostByVariant,
+    supplierStockByVariant,
+  ])
 
   const roundedBillTotal = roundMoney(cartSummary.totalAmount)
   const effectiveReceivedNow = receivedFull
@@ -389,7 +510,11 @@ export default function StockOutPage({ data, actions }) {
       setCheckoutError(cartSummary.billDiscountError)
       return
     }
-    if (cartSummary.overStockItems.length > 0 && !confirmNegative) {
+    if (
+      (cartSummary.overStockItems.length > 0 ||
+        cartSummary.overSupplierStockItems.length > 0) &&
+      !confirmNegative
+    ) {
       setConfirmNegative(true)
       return
     }
@@ -591,11 +716,12 @@ export default function StockOutPage({ data, actions }) {
                     products={data.products}
                     placeholder={
                       data.variants.length
-                        ? 'Or search by part number (min 2 chars)…'
+                        ? 'Or search by part no., name, or model…'
                         : 'No parts in catalogue yet'
                     }
-                    ariaLabel="Search part by part number to add to bill"
+                    ariaLabel="Search part by part number, name, or vehicle model to add to bill"
                     showStock
+                    includeNameAndVehicle
                     onSelect={(variant) => handlePartSearchSelect(variant)}
                   />
                 </div>
@@ -641,23 +767,30 @@ export default function StockOutPage({ data, actions }) {
                     if (!v) return null
                     const pricing = resolveBuyerPricing(data, v.id, buyerId)
                     const unitPriceNum = parseFloat(item.price)
-                    const lineCalc = cartSummary.lineResults.get(v.id)
+                    const lineCalc = cartSummary.lineResults.get(item.lineId)
                     const grossLine = lineCalc?.grossAmount || 0
                     const lineDiscountAmt = lineCalc?.discountAmount || 0
                     const lineTotal = lineCalc?.netAmount || 0
                     const effectiveUnitRate = lineCalc?.effectiveUnitPrice || 0
                     const hasValidPrice = Boolean(lineCalc?.priceValid)
                     const costInfo = purchaseCostByVariant.get(v.id)
+                    const stockInfo = supplierStockByVariant.get(v.id)
                     const selectedSupplier =
                       item.selectedSupplierId && costInfo?.hasHistory
                         ? costInfo.suppliers.find(
                             (s) => s.supplierId === item.selectedSupplierId
                           )
                         : null
+                    const selectedSupStock =
+                      selectedSupplier && stockInfo
+                        ? stockInfo.suppliers.find(
+                            (s) => s.supplierId === selectedSupplier.supplierId
+                          )
+                        : null
                     const activeBuyCost = selectedSupplier
                       ? selectedSupplier.lastCost
                       : costInfo?.avgCost
-                    const isCostExpanded = Boolean(expandedCostIds[v.id])
+                    const isCostExpanded = Boolean(expandedCostIds[item.lineId])
                     const hasItemDiscount =
                       item.discountValue !== '' && Number(item.discountValue) > 0
                     const showDiscountControl = item.discountOpen || hasItemDiscount
@@ -673,14 +806,37 @@ export default function StockOutPage({ data, actions }) {
                           : unitProfit < -0.005
                             ? 'loss'
                             : 'even'
-                    const overStock = item.qty > v.stock
+                    const combinedVariantQty =
+                      cartSummary.totalQtyByVariant.get(v.id) || item.qty
+                    const variantLineCount =
+                      cartSummary.lineCountByVariant.get(v.id) || 1
+                    const overStock = combinedVariantQty > v.stock
+                    const combinedSupplierQty = selectedSupplier
+                      ? cartSummary.totalQtyByVariantSupplier.get(
+                          `${v.id}::${selectedSupplier.supplierId}`
+                        ) || item.qty
+                      : 0
+                    const overSupplierStock = Boolean(
+                      selectedSupStock &&
+                        combinedSupplierQty > selectedSupStock.remainingUnits
+                    )
+                    const usedByOtherLines = new Set(
+                      cart
+                        .filter(
+                          (other) =>
+                            other.lineId !== item.lineId &&
+                            other.variantId === v.id &&
+                            other.selectedSupplierId
+                        )
+                        .map((other) => other.selectedSupplierId)
+                    )
                     const priceChangedFromHistory =
                       pricing.buyerLastPrice !== null &&
                       !Number.isNaN(unitPriceNum) &&
                       unitPriceNum !== pricing.buyerLastPrice
 
                     return (
-                      <tr key={v.id}>
+                      <tr key={item.lineId}>
                         <td className="cart-part-cell">
                           <div className="tname">{variantLabel(data, v)}</div>
                           <div className="tsub mono">
@@ -705,6 +861,22 @@ export default function StockOutPage({ data, actions }) {
                                   <>
                                     From {selectedSupplier.supplierName}:{' '}
                                     <strong>{money(selectedSupplier.lastCost)}</strong>
+                                    {selectedSupStock && (
+                                      <span
+                                        className={`sup-stock-inline ${
+                                          overSupplierStock ||
+                                          selectedSupStock.remainingUnits <= 0
+                                            ? 'is-warn'
+                                            : ''
+                                        }`}
+                                      >
+                                        {' '}
+                                        ·{' '}
+                                        {selectedSupStock.remainingUnits <= 0
+                                          ? '0 left'
+                                          : `${selectedSupStock.remainingUnits} left`}
+                                      </span>
+                                    )}
                                   </>
                                 ) : (
                                   <>
@@ -725,17 +897,29 @@ export default function StockOutPage({ data, actions }) {
                                 </span>
                               )}
                               {costInfo.supplierCount > 1 && (
-                                <button
-                                  type="button"
-                                  className="cost-suppliers-toggle"
-                                  onClick={() => toggleSupplierCostBreakdown(v.id)}
-                                  aria-expanded={isCostExpanded}
-                                >
-                                  {selectedSupplier
-                                    ? 'Change'
-                                    : `Pick supplier (${costInfo.supplierCount})`}{' '}
-                                  {isCostExpanded ? '▴' : '▾'}
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    className="cost-suppliers-toggle"
+                                    onClick={() => toggleSupplierCostBreakdown(item.lineId)}
+                                    aria-expanded={isCostExpanded}
+                                  >
+                                    {selectedSupplier
+                                      ? 'Change'
+                                      : `Pick supplier (${costInfo.supplierCount})`}{' '}
+                                    {isCostExpanded ? '▴' : '▾'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cost-split-btn"
+                                    onClick={() =>
+                                      splitCartItemForOtherSupplier(item.lineId)
+                                    }
+                                    title="Add another line for this same part from a different supplier"
+                                  >
+                                    + Another supplier
+                                  </button>
+                                </>
                               )}
                             </div>
                           ) : (
@@ -754,7 +938,7 @@ export default function StockOutPage({ data, actions }) {
                                 role="radio"
                                 aria-checked={!selectedSupplier}
                                 className={`supplier-cost-option ${!selectedSupplier ? 'is-selected' : ''}`}
-                                onClick={() => selectCostSupplier(v.id, null)}
+                                onClick={() => selectCostSupplier(item.lineId, null)}
                               >
                                 <span className="sup-radio-dot" aria-hidden="true" />
                                 <div className="supplier-cost-name">
@@ -768,6 +952,7 @@ export default function StockOutPage({ data, actions }) {
                               {costInfo.suppliers.map((sup) => {
                                 const isPicked =
                                   selectedSupplier?.supplierId === sup.supplierId
+                                const isUsedElsewhere = usedByOtherLines.has(sup.supplierId)
                                 const supDiff = hasValidPrice
                                   ? roundMoney(effectiveUnitRate - sup.lastCost)
                                   : null
@@ -779,9 +964,9 @@ export default function StockOutPage({ data, actions }) {
                                       : supDiff < -0.005
                                         ? 'is-loss'
                                         : 'is-even'
-                                const supStock = supplierStockByVariant
-                                  .get(v.id)
-                                  ?.suppliers.find((s) => s.supplierId === sup.supplierId)
+                                const supStock = stockInfo?.suppliers.find(
+                                  (s) => s.supplierId === sup.supplierId
+                                )
                                 return (
                                   <button
                                     key={sup.supplierId || sup.supplierName}
@@ -789,7 +974,9 @@ export default function StockOutPage({ data, actions }) {
                                     role="radio"
                                     aria-checked={isPicked}
                                     className={`supplier-cost-option ${isPicked ? 'is-selected' : ''}`}
-                                    onClick={() => selectCostSupplier(v.id, sup.supplierId)}
+                                    onClick={() =>
+                                      selectCostSupplier(item.lineId, sup.supplierId)
+                                    }
                                   >
                                     <span className="sup-radio-dot" aria-hidden="true" />
                                     <div className="supplier-cost-name">
@@ -801,6 +988,7 @@ export default function StockOutPage({ data, actions }) {
                                             : `${supStock.remainingUnits} left`
                                           : `${sup.totalUnits} pcs`}
                                         {sup.lastDate ? ` · ${sup.lastDate}` : ''}
+                                        {isUsedElsewhere ? ' · in bill' : ''}
                                       </small>
                                     </div>
                                     <div className="supplier-cost-values mono">
@@ -825,7 +1013,18 @@ export default function StockOutPage({ data, actions }) {
                           )}
                           {overStock && (
                             <div className="cart-stock-warn">
-                              Exceeds stock by {item.qty - v.stock} unit(s)
+                              {variantLineCount > 1
+                                ? `Combined qty (${combinedVariantQty}) exceeds total stock (${v.stock}) by ${combinedVariantQty - v.stock} unit(s)`
+                                : `Exceeds stock by ${combinedVariantQty - v.stock} unit(s)`}
+                            </div>
+                          )}
+                          {overSupplierStock && (
+                            <div className="cart-supplier-warn">
+                              {selectedSupStock.remainingUnits <= 0
+                                ? `No stock left from ${selectedSupplier.supplierName} (billing ${combinedSupplierQty})`
+                                : combinedSupplierQty > item.qty
+                                  ? `Combined qty (${combinedSupplierQty}) exceeds ${selectedSupplier.supplierName} stock (${selectedSupStock.remainingUnits} left)`
+                                  : `Exceeds ${selectedSupplier.supplierName} stock (${selectedSupStock.remainingUnits} left) by ${combinedSupplierQty - selectedSupStock.remainingUnits} unit(s)`}
                             </div>
                           )}
                         </td>
@@ -836,7 +1035,7 @@ export default function StockOutPage({ data, actions }) {
                             min="0"
                             step="0.01"
                             value={item.price}
-                            onChange={(e) => updateItemPrice(v.id, e.target.value)}
+                            onChange={(e) => updateItemPrice(item.lineId, e.target.value)}
                             placeholder="0.00"
                             aria-label={`Unit price for ${variantLabel(data, v)}`}
                           />
@@ -848,7 +1047,7 @@ export default function StockOutPage({ data, actions }) {
                                 step="0.01"
                                 value={item.discountValue}
                                 onChange={(e) =>
-                                  updateItemDiscount(v.id, {
+                                  updateItemDiscount(item.lineId, {
                                     discountValue: e.target.value,
                                   })
                                 }
@@ -862,7 +1061,9 @@ export default function StockOutPage({ data, actions }) {
                                   type="button"
                                   className={item.discountType !== 'percent' ? 'active' : ''}
                                   onClick={() =>
-                                    updateItemDiscount(v.id, { discountType: 'amount' })
+                                    updateItemDiscount(item.lineId, {
+                                      discountType: 'amount',
+                                    })
                                   }
                                 >
                                   ₹
@@ -871,7 +1072,9 @@ export default function StockOutPage({ data, actions }) {
                                   type="button"
                                   className={item.discountType === 'percent' ? 'active' : ''}
                                   onClick={() =>
-                                    updateItemDiscount(v.id, { discountType: 'percent' })
+                                    updateItemDiscount(item.lineId, {
+                                      discountType: 'percent',
+                                    })
                                   }
                                 >
                                   %
@@ -883,7 +1086,7 @@ export default function StockOutPage({ data, actions }) {
                                 title="Remove discount"
                                 aria-label="Remove item discount"
                                 onClick={() =>
-                                  updateItemDiscount(v.id, {
+                                  updateItemDiscount(item.lineId, {
                                     discountValue: '',
                                     discountOpen: false,
                                   })
@@ -898,7 +1101,7 @@ export default function StockOutPage({ data, actions }) {
                                 type="button"
                                 className="inline-link-btn"
                                 onClick={() =>
-                                  updateItemDiscount(v.id, { discountOpen: true })
+                                  updateItemDiscount(item.lineId, { discountOpen: true })
                                 }
                               >
                                 + Discount
@@ -923,7 +1126,7 @@ export default function StockOutPage({ data, actions }) {
                                 type="button"
                                 className="inline-link-btn"
                                 onClick={() =>
-                                  updateItemPrice(v.id, String(pricing.anyLastPrice))
+                                  updateItemPrice(item.lineId, String(pricing.anyLastPrice))
                                 }
                               >
                                 Use
@@ -940,7 +1143,7 @@ export default function StockOutPage({ data, actions }) {
                           <div className="stepper">
                             <button
                               type="button"
-                              onClick={() => updateItemQty(v.id, item.qty - 1)}
+                              onClick={() => updateItemQty(item.lineId, item.qty - 1)}
                               aria-label="Decrease units"
                             >
                               −
@@ -950,12 +1153,12 @@ export default function StockOutPage({ data, actions }) {
                               min="1"
                               step="1"
                               value={item.qty}
-                              onChange={(e) => updateItemQty(v.id, e.target.value)}
+                              onChange={(e) => updateItemQty(item.lineId, e.target.value)}
                               aria-label="Units"
                             />
                             <button
                               type="button"
-                              onClick={() => updateItemQty(v.id, item.qty + 1)}
+                              onClick={() => updateItemQty(item.lineId, item.qty + 1)}
                               aria-label="Increase units"
                             >
                               +
@@ -981,7 +1184,7 @@ export default function StockOutPage({ data, actions }) {
                           <button
                             type="button"
                             className="ghost"
-                            onClick={() => removeItem(v.id)}
+                            onClick={() => removeItem(item.lineId)}
                           >
                             Remove
                           </button>
@@ -1010,8 +1213,14 @@ export default function StockOutPage({ data, actions }) {
               </div>
               <div className="summary-row">
                 <span>Distinct parts</span>
-                <strong className="mono">{cart.length}</strong>
+                <strong className="mono">{cartSummary.distinctVariantCount}</strong>
               </div>
+              {cart.length > cartSummary.distinctVariantCount && (
+                <div className="summary-row">
+                  <span>Bill lines</span>
+                  <strong className="mono">{cart.length}</strong>
+                </div>
+              )}
               <div className="summary-row">
                 <span>Total units</span>
                 <strong className="mono">{cartSummary.totalUnits}</strong>
@@ -1206,6 +1415,20 @@ export default function StockOutPage({ data, actions }) {
               </div>
             )}
 
+            {confirmNegative && cartSummary.overSupplierStockItems.length > 0 && (
+              <div className="hint danger-hint">
+                <b>Supplier stock warning:</b>{' '}
+                {cartSummary.overSupplierStockItems
+                  .map(
+                    (x) =>
+                      `${x.name} — ${x.supplierName} has ${x.remainingUnits} left, billing ${x.qty}`
+                  )
+                  .join('; ')}
+                . Use <b>+ Another supplier</b> to split this bill across suppliers, or click
+                below again to pull excess from another supplier&apos;s oldest stock.
+              </div>
+            )}
+
             <button
               type="button"
               className="primary"
@@ -1213,7 +1436,9 @@ export default function StockOutPage({ data, actions }) {
               onClick={completeBill}
             >
               {confirmNegative
-                ? 'Confirm Negative Stock & Complete Bill'
+                ? cartSummary.overStockItems.length > 0
+                  ? 'Confirm Negative Stock & Complete Bill'
+                  : 'Confirm & Complete Bill'
                 : 'Complete Bill & Deduct Stock'}
             </button>
 
@@ -1408,6 +1633,7 @@ export default function StockOutPage({ data, actions }) {
           setCart((prev) => [
             ...prev,
             {
+              lineId: createCartLineId(),
               variantId,
               qty: 1,
               price: pricing.assumedPrice,
@@ -1415,6 +1641,7 @@ export default function StockOutPage({ data, actions }) {
               discountType: 'amount',
               discountValue: '',
               discountOpen: false,
+              selectedSupplierId: null,
             },
           ])
           setScannerFeedback({

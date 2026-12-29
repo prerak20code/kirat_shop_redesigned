@@ -470,13 +470,19 @@ export function searchVariantsByPartNumber(
   variants,
   products,
   rawQuery,
-  { minChars = 2, limit = 20, includeBarcodeFallback = true } = {}
+  {
+    minChars = 2,
+    limit = 20,
+    includeBarcodeFallback = true,
+    includeNameAndVehicle = false,
+  } = {}
 ) {
   const query = normalizeScanCode(rawQuery)
   if (query.length < minChars || !Array.isArray(variants)) return []
 
   const queryLower = query.toLowerCase()
   const queryCompact = compactCode(query)
+  const queryTokens = queryLower.split(/\s+/).filter(Boolean)
   const productById = new Map(
     (Array.isArray(products) ? products : []).map((p) => [p.id, p])
   )
@@ -485,6 +491,8 @@ export function searchVariantsByPartNumber(
   const containsMatches = []
   const barcodePrefixMatches = []
   const barcodeContainsMatches = []
+  const detailPhraseMatches = []
+  const detailTokenMatches = []
 
   const testField = (rawValue) => {
     const trimmed = String(rawValue || '').trim()
@@ -505,13 +513,15 @@ export function searchVariantsByPartNumber(
   for (const v of variants) {
     if (!v) continue
     const product = productById.get(v.productId)
+    const productName = product ? product.name : '—'
+    const category = product ? product.category : ''
     const partMatch = testField(v.partNo)
 
     if (partMatch) {
       const entry = {
         variant: v,
-        productName: product ? product.name : '—',
-        category: product ? product.category : '',
+        productName,
+        category,
         partNoKey: partMatch.key,
         matchedViaBarcode: false,
       }
@@ -528,8 +538,8 @@ export function searchVariantsByPartNumber(
       if (barcodeMatch) {
         const entry = {
           variant: v,
-          productName: product ? product.name : '—',
-          category: product ? product.category : '',
+          productName,
+          category,
           partNoKey: barcodeMatch.key,
           matchedViaBarcode: true,
         }
@@ -537,6 +547,52 @@ export function searchVariantsByPartNumber(
           barcodePrefixMatches.push(entry)
         } else {
           barcodeContainsMatches.push(entry)
+        }
+        continue
+      }
+    }
+
+    if (includeNameAndVehicle) {
+      const nameLower = String(product?.name || '').toLowerCase()
+      const vehicleLower = String(v.vehicle || '').toLowerCase()
+      const brandLower = String(v.brand || '').toLowerCase()
+      const haystack = [
+        nameLower,
+        brandLower,
+        vehicleLower,
+        String(category || '').toLowerCase(),
+        String(v.partNo || '').toLowerCase(),
+        String(v.barcode || '').toLowerCase(),
+      ].join(' ')
+      const haystackCompact = compactCode(haystack)
+
+      const phraseHit =
+        nameLower.includes(queryLower) ||
+        vehicleLower.includes(queryLower) ||
+        brandLower.includes(queryLower) ||
+        (queryCompact.length >= minChars &&
+          (compactCode(nameLower).includes(queryCompact) ||
+            compactCode(vehicleLower).includes(queryCompact)))
+
+      const allTokensHit =
+        queryTokens.length > 0 &&
+        queryTokens.every(
+          (tok) => haystack.includes(tok) || haystackCompact.includes(compactCode(tok))
+        )
+
+      if (phraseHit || allTokensHit) {
+        const entry = {
+          variant: v,
+          productName,
+          category,
+          partNoKey: String(v.partNo || v.barcode || '').trim().toLowerCase(),
+          matchedViaBarcode: false,
+          matchedViaDetails: true,
+        }
+        if (phraseHit) {
+          detailPhraseMatches.push(entry)
+        } else {
+          detailTokenMatches.push(entry)
         }
       }
     }
@@ -549,16 +605,27 @@ export function searchVariantsByPartNumber(
     (a.variant.vehicle || '').localeCompare(b.variant.vehicle || '') ||
     String(a.variant.id || '').localeCompare(String(b.variant.id || ''))
 
+  const compareDetailEntries = (a, b) =>
+    a.productName.localeCompare(b.productName) ||
+    (a.variant.vehicle || '').localeCompare(b.variant.vehicle || '') ||
+    (a.variant.brand || '').localeCompare(b.variant.brand || '') ||
+    a.partNoKey.localeCompare(b.partNoKey) ||
+    String(a.variant.id || '').localeCompare(String(b.variant.id || ''))
+
   prefixMatches.sort(compareEntries)
   containsMatches.sort(compareEntries)
   barcodePrefixMatches.sort(compareEntries)
   barcodeContainsMatches.sort(compareEntries)
+  detailPhraseMatches.sort(compareDetailEntries)
+  detailTokenMatches.sort(compareDetailEntries)
 
   const combined = [
     ...prefixMatches,
     ...containsMatches,
     ...barcodePrefixMatches,
     ...barcodeContainsMatches,
+    ...detailPhraseMatches,
+    ...detailTokenMatches,
   ].slice(0, limit)
 
   // Count occurrences of each normalized part number across the catalogue so the UI
@@ -571,11 +638,16 @@ export function searchVariantsByPartNumber(
     duplicateCounts.set(key, (duplicateCounts.get(key) || 0) + 1)
   }
 
-  return combined.map((entry) => ({
-    ...entry,
-    isDuplicatePartNo:
-      !entry.matchedViaBarcode && (duplicateCounts.get(entry.partNoKey) || 0) > 1,
-  }))
+  return combined.map((entry) => {
+    const normalizedPartNo = String(entry.variant?.partNo || '').trim().toLowerCase()
+    return {
+      ...entry,
+      isDuplicatePartNo:
+        !entry.matchedViaBarcode &&
+        normalizedPartNo.length > 0 &&
+        (duplicateCounts.get(normalizedPartNo) || 0) > 1,
+    }
+  })
 }
 
 export function nextInvoiceNo(state) {

@@ -246,6 +246,8 @@ function legacySaleReference(sale) {
 export function buildBuyerLedgerEntries(state, buyerId) {
   const bills = Array.isArray(state?.bills) ? state.bills : []
   const sales = Array.isArray(state?.sales) ? state.sales : []
+  const suppliers = Array.isArray(state?.suppliers) ? state.suppliers : []
+  const supplierNameById = new Map(suppliers.map((s) => [s.id, s.name]))
   const existingBillIds = new Set(bills.map((b) => b.id))
   const entries = []
 
@@ -294,6 +296,14 @@ export function buildBuyerLedgerEntries(state, buyerId) {
           discountValue: Number(item.discountValue) || 0,
           discountAmount,
           lineTotal: netLine,
+          costBasisSupplierId: item.costBasisSupplierId || null,
+          costBasisSupplierName: item.costBasisSupplierId
+            ? supplierNameById.get(item.costBasisSupplierId) || 'Unknown supplier'
+            : '',
+          costBasisUnitCost:
+            item.costBasisUnitCost !== null && item.costBasisUnitCost !== undefined
+              ? Number(item.costBasisUnitCost)
+              : null,
           ...resolveLineItemInfo(state, item.variantId),
         }
       }),
@@ -1249,6 +1259,8 @@ export function applyUndoSale(state, saleId) {
               price: x.price,
               discountType: x.discountType || 'amount',
               discountValue: x.discountValue || 0,
+              costBasisSupplierId: x.costBasisSupplierId || null,
+              costBasisUnitCost: x.costBasisUnitCost ?? null,
             })),
             {
               type: b.billDiscountType || 'amount',
@@ -1264,6 +1276,8 @@ export function applyUndoSale(state, saleId) {
                   price: x.price,
                   discountType: x.discountType || 'amount',
                   discountValue: x.discountValue || 0,
+                  costBasisSupplierId: x.costBasisSupplierId || null,
+                  costBasisUnitCost: x.costBasisUnitCost ?? null,
                 })),
                 null
               )
@@ -1277,6 +1291,12 @@ export function applyUndoSale(state, saleId) {
               discountValue: x.discountValue,
               discountAmount: x.discountAmount,
               netAmount: x.netAmount,
+              ...(x.costBasisSupplierId
+                ? {
+                    costBasisSupplierId: x.costBasisSupplierId,
+                    costBasisUnitCost: x.costBasisUnitCost,
+                  }
+                : {}),
             })),
             totalUnits: safePricing.totalUnits,
             subtotalAmount: safePricing.subtotalAmount,

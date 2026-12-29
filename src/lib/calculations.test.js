@@ -326,3 +326,64 @@ test('variantSupplierStockBreakdown tracks remaining stock per supplier with tag
   const bdOpening = variantSupplierStockBreakdown(stateOpening, 'v1')
   assert.equal(bdOpening.openingStockUnits, 3)
 })
+
+test('searchVariantsByPartNumber matches product name, vehicle model, and multi-word queries when includeNameAndVehicle is enabled', () => {
+  // Default mode remains part-number/barcode only
+  assert.equal(
+    searchVariantsByPartNumber(sampleState.variants, sampleState.products, 'air filter').length,
+    0
+  )
+
+  // Search by part name
+  const airHits = searchVariantsByPartNumber(
+    sampleState.variants,
+    sampleState.products,
+    'air filter',
+    { includeNameAndVehicle: true }
+  )
+  assert.equal(airHits.length, 1)
+  assert.equal(airHits[0].variant.id, 'v4')
+  assert.equal(airHits[0].matchedViaDetails, true)
+
+  // Search by vehicle model
+  const swiftHits = searchVariantsByPartNumber(
+    sampleState.variants,
+    sampleState.products,
+    'swift',
+    { includeNameAndVehicle: true }
+  )
+  assert.equal(swiftHits.length, 1)
+  assert.equal(swiftHits[0].variant.id, 'v1')
+
+  // Multi-word search across part name + vehicle model
+  const multiHits = searchVariantsByPartNumber(
+    sampleState.variants,
+    sampleState.products,
+    'brake innova',
+    { includeNameAndVehicle: true }
+  )
+  assert.equal(multiHits.length, 1)
+  assert.equal(multiHits[0].variant.id, 'v6')
+
+  // Part-number matches still rank ahead of detail matches
+  const rankedHits = searchVariantsByPartNumber(
+    [
+      ...sampleState.variants,
+      {
+        id: 'v9',
+        productId: 'p2',
+        brand: 'Bosch',
+        vehicle: 'Alto 800',
+        partNo: 'AF-100',
+        barcode: 'AF100',
+        stock: 5,
+        minStock: 2,
+      },
+    ],
+    sampleState.products,
+    'af',
+    { includeNameAndVehicle: true }
+  )
+  assert.equal(rankedHits[0].variant.id, 'v9')
+})
+
